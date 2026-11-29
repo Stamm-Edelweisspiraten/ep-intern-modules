@@ -24,6 +24,7 @@ import {
 	runJobNow,
 	schema,
 	setMailTransportForTests,
+	setPdfRendererForTests,
 	syncModules,
 	useTestDatabase
 } from '$testing';
@@ -100,6 +101,8 @@ beforeAll(async () => {
 	admin = await ctxOf(u!.id);
 	key = (await createApiKey(admin, { name: 'a', scopes: [...admin.permissions] })).key;
 	setMailTransportForTests({ sendMail: async (m) => void mails.push(m) });
+	// Rechnungs-PDF ohne Chromium (in der CI nicht installiert) – Inhalt prüfen andere Tests der Kasse
+	setPdfRendererForTests(async () => new TextEncoder().encode('%PDF-fake'));
 	setTodayForTests('2026-10-19');
 
 	kindId = (
@@ -152,6 +155,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
 	setMailTransportForTests(undefined);
+	setPdfRendererForTests(undefined);
 	setTodayForTests(null);
 	await close();
 });
