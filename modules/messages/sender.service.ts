@@ -78,8 +78,8 @@ async function personalSender(
 			hint: 'Für persönliche Adressen fehlt die Domain in den Einstellungen des Moduls Nachrichten.'
 		};
 	}
-	const members = await core.modules.use<MembersService>('members', MODULE_ID);
-	let name = await members.getOwnMemberName(ctx);
+	const members = await core.modules.useOptional<MembersService>('members', MODULE_ID);
+	let name = (await members?.getOwnMemberName(ctx)) ?? null;
 	if (!name && ctx.userId) {
 		const [me] = await core.users.directory(ctx, { ids: [ctx.userId], limit: 1 });
 		if (me) name = splitFullName(me.name);
@@ -151,8 +151,8 @@ export async function listSenders(
 		}
 	}
 
-	const members = await core.modules.use<MembersService>('members', MODULE_ID);
-	for (const g of await members.listLedGroups(ctx)) {
+	const members = await core.modules.useOptional<MembersService>('members', MODULE_ID);
+	for (const g of (await members?.listLedGroups(ctx)) ?? []) {
 		if (!g.email) continue;
 		senders.push({
 			key: `group:${g.id}`,
@@ -190,6 +190,7 @@ export async function listSenders(
 	const inbox = await core.settings.getMany([INBOX_SETTING_KEYS.enabled]);
 	return {
 		senders,
+		membersEnabled: members !== null,
 		inboxEnabled: inbox[INBOX_SETTING_KEYS.enabled] === true,
 		accountEmail: await accountEmail(ctx),
 		replyToDefault: settings.replyTo,

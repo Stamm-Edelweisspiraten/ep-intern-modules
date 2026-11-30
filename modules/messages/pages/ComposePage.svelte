@@ -462,8 +462,8 @@
 	$effect(() => {
 		const q = search.trim();
 		clearTimeout(searchTimer);
-		// Adressen (mit @) suchen keine Mitglieder
-		if (q.length < 2 || q.includes('@')) {
+		// Adressen (mit @) suchen keine Mitglieder; ohne Modul „Mitglieder & Gruppen“ nur Adressen
+		if (q.length < 2 || q.includes('@') || senders?.membersEnabled === false) {
 			memberResults = [];
 			return;
 		}
@@ -805,7 +805,9 @@
 								bind:value={search}
 								placeholder={groupIds.length || members.length || addresses.length
 									? ''
-									: 'Gruppe, Mitglied oder E-Mail-Adresse …'}
+									: senders?.membersEnabled === false
+										? 'E-Mail-Adresse …'
+										: 'Gruppe, Mitglied oder E-Mail-Adresse …'}
 								autocomplete="off"
 								onfocus={() => (focused = true)}
 								onblur={() =>

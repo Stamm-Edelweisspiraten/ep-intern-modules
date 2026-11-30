@@ -21,8 +21,11 @@ import {
 import { dedupeAddresses, normalizeAddress } from './sender';
 import { loadSettings } from './sender.service';
 
+/** Mitglieder & Gruppen sind optional: ohne das Modul gehen nur frei eingegebene Adressen */
 async function membersService(): Promise<MembersService> {
-	return core.modules.use<MembersService>('members', MODULE_ID);
+	const members = await core.modules.useOptional<MembersService>('members', MODULE_ID);
+	if (!members) throw errors.moduleDisabled('members');
+	return members;
 }
 
 /** Mitglieder-IDs aus Gruppen und Einzelauswahl, geprüft gegen den Bereich der Person */

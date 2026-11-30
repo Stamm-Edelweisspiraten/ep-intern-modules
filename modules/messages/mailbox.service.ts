@@ -45,9 +45,9 @@ export async function loadMailboxDirectory(): Promise<MailboxEntry[]> {
 	const senders = new Set(await core.permissions.usersWith(PERM_SEND));
 	const out: MailboxEntry[] = [];
 
-	const members = await core.modules.use<MembersService>('members', MODULE_ID);
+	const members = await core.modules.useOptional<MembersService>('members', MODULE_ID);
 	if (settings.personalEnabled && isValidDomain(settings.domain) && senders.size) {
-		const own = new Map((await members.listSelfMemberNames()).map((n) => [n.userId, n]));
+		const own = new Map(((await members?.listSelfMemberNames()) ?? []).map((n) => [n.userId, n]));
 		const accounts = await core.users.byIds(system(), [...senders]);
 		for (const userId of senders) {
 			const name = own.get(userId) ?? splitFullName(accounts.get(userId)?.name ?? '');
@@ -79,7 +79,7 @@ export async function loadMailboxDirectory(): Promise<MailboxEntry[]> {
 		}
 	}
 
-	for (const g of await members.listGroupMailboxes()) {
+	for (const g of (await members?.listGroupMailboxes()) ?? []) {
 		out.push({
 			key: `group:${g.id}`,
 			kind: 'group',

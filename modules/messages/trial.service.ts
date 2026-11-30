@@ -83,8 +83,9 @@ export async function receiveTrial(
 ): Promise<{ received: true; group: string | null }> {
 	requirePow(input.pow);
 
-	const members = await core.modules.use<MembersService>('members', MODULE_ID);
-	const pick = pickTrialGroup(await members.listWebsiteGroupRefs(), input);
+	// Ohne Mitglieder & Gruppen landet die Anfrage im Stamm-Postfach
+	const members = await core.modules.useOptional<MembersService>('members', MODULE_ID);
+	const pick = pickTrialGroup((await members?.listWebsiteGroupRefs()) ?? [], input);
 	const directory = await loadMailboxDirectory();
 	const entry = pick ? directory.find((e) => e.key === `group:${pick.group.id}`) : undefined;
 
