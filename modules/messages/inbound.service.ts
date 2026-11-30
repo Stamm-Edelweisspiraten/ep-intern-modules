@@ -10,6 +10,9 @@
  * 4. Erst danach werden die erfolgreich gespeicherten Mails im IMAP-Postfach in den Ablageordner verschoben;
  *    bricht der Lauf vorher ab, verhindert der Doppelimport-Schutz Duplikate beim nächsten Lauf.
  * 5. Benachrichtigungen (`inbox-notify.service.ts`) und Audit (nur Zähler).
+ *
+ * Zusatzpostfächer mit eigenem IMAP-Server (`pollOwnMailbox`) laufen im selben Lauf vorher: ohne Zuordnung
+ * direkt ins Postfach, Mails bleiben auf dem Server (Fortschritt über UID/UIDVALIDITY, kein MOVE).
  * Core-Aufrufe nie innerhalb einer Modul-Transaktion (PGlite).
  */
 import { createHash } from 'node:crypto';
@@ -24,6 +27,12 @@ import {
 	rowsOf,
 	safeFileName
 } from '$lib/sdk/server';
+import {
+	type ImapMailbox,
+	imapMailboxes,
+	saveImapState,
+	shortServerError
+} from './extra-mailbox.service';
 import { htmlToText, sanitizeInbound, textToHtml } from './html';
 import { type ImapConfig, type ImapMessage, openImap } from './imap.client';
 import { type ParsedInbound, parseInbound } from './inbound-parse';
@@ -184,12 +193,20 @@ async function removePaths(paths: string[]): Promise<void> {
 	);
 }
 
+/** Festes Ziel (Postfach mit eigenem Server) statt Zuordnung über die Adressen */
+interface FixedTarget {
+	key: string;
+	name: string;
+	address: string;
+}
+
 /** Eine Mail importieren: `true` = erledigt (verschieben), `false` = übersprungen (auch verschieben) */
 async function importOne(
 	msg: ImapMessage,
 	dir: Directory,
 	spamEnv: SpamEnvironment,
-	imported: ImportedMail[]
+	imported: ImportedMail[],
+	fixed?: FixedTarget
 ): Promise<'imported' | 'skipped'> {
 	const parsed = await parseInbound(msg.source);
 	if (parsed.ownNotification) return 'skipped';
@@ -199,13 +216,15 @@ async function importOne(
 		...parsed.to.map((a) => a.address),
 		...parsed.cc.map((a) => a.address)
 	];
-	const route = routeAddresses(candidates, dir.index, dir.ownDomains);
-	const targets: { key: string; name: string; address: string }[] = route.targets.map((t) => ({
-		key: t.mailbox.key,
-		name: t.mailbox.name,
-		address: t.address
-	}));
-	if (route.unassigned) {
+	const route = fixed ? null : routeAddresses(candidates, dir.index, dir.ownDomains);
+	const targets: FixedTarget[] = fixed
+		? [fixed]
+		: route!.targets.map((t) => ({
+				key: t.mailbox.key,
+				name: t.mailbox.name,
+				address: t.address
+			}));
+	if (route?.unassigned) {
 		targets.push({ key: UNASSIGNED, name: 'Nicht zugeordnet', address: route.unassigned.address });
 	}
 	const dedupeKey = parsed.messageId ?? `sha256:${sha256(msg.source)}`;
@@ -246,7 +265,7 @@ async function importOne(
 							${JSON.stringify(parsed.to)}::jsonb, ${JSON.stringify(parsed.cc)}::jsonb,
 							${parsed.subject}, ${bodyHtml}, ${bodyText}, ${receivedAt}::timestamptz, ${msg.size},
 							${verdict.spam}, ${parsed.autoSubmitted}, ${parsed.authResult},
-							${target.key === UNASSIGNED ? (route.unassigned?.reason ?? 'unknown') : null},
+							${target.key === UNASSIGNED ? (route?.unassigned?.reason ?? 'unknown') : null},
 							${msg.truncated},
 							${JSON.stringify(files.skipped.map((s) => ({ filename: s.filename, contentType: s.contentType, size: s.size })))}::jsonb,
 							${sanitized.blockedImages},
@@ -323,11 +342,143 @@ async function savePollState(status: 'ok' | 'error', message: string): Promise<v
 	);
 }
 
+/** Directory und Spam-Umgebung erst laden, wenn ein Postfach Mails hat (der Job läuft jede Minute) */
+function lazyEnvironment() {
+	let env: Promise<{ dir: Directory; spam: SpamEnvironment }> | null = null;
+	return () => {
+		env ??= loadDirectory().then(async (dir) => ({
+			dir,
+			spam: await loadSpamEnvironment(dir.ownDomains)
+		}));
+		return env;
+	};
+}
+
+/**
+ * Ein Postfach mit eigenem IMAP-Server abrufen: neue Mails (UID > zuletzt übernommene) direkt ins Postfach.
+ * Wirft nie; Fehler stehen im Status des Postfachs. Bei einem Fehler endet der Lauf an dieser Mail,
+ * damit sie beim nächsten Mal erneut versucht wird.
+ */
+async function pollOwnMailbox(
+	box: ImapMailbox,
+	environment: ReturnType<typeof lazyEnvironment>,
+	imported: ImportedMail[]
+): Promise<{ mails: number; skipped: number; failed: number }> {
+	const counts = { mails: 0, skipped: 0, failed: 0 };
+	let session: Awaited<ReturnType<typeof openImap>>;
+	try {
+		session = await openImap({
+			host: box.host,
+			port: box.port,
+			secure: box.secure,
+			user: box.user,
+			password: box.password,
+			folder: box.folder,
+			processedFolder: ''
+		});
+	} catch (e) {
+		await saveImapState(box.id, {
+			status: 'error',
+			message: `Verbindung fehlgeschlagen: ${shortServerError(e)}`
+		});
+		counts.failed++;
+		return counts;
+	}
+	try {
+		let since = box.uidValidity == null ? 0 : box.lastUid;
+		let batch = await session.fetchNew(since, INBOX_FETCH_LIMIT, INBOX_MAX_BYTES);
+		if (box.uidValidity != null && batch.uidValidity !== box.uidValidity && since > 0) {
+			// Server hat die UIDs neu vergeben → von vorn (Doppelimport-Schutz verhindert Duplikate)
+			since = 0;
+			batch = await session.fetchNew(0, INBOX_FETCH_LIMIT, INBOX_MAX_BYTES);
+		}
+		let lastUid = since;
+		let error: string | null = null;
+		const target = { key: box.key, name: box.name, address: box.address };
+		for (const msg of batch.messages) {
+			try {
+				const env = await environment();
+				const result = await importOne(msg, env.dir, env.spam, imported, target);
+				if (result === 'skipped') counts.skipped++;
+				else counts.mails++;
+				lastUid = msg.uid;
+			} catch (e) {
+				counts.failed++;
+				error = `Mail ${msg.uid} nicht übernommen: ${shortServerError(e)}`;
+				break;
+			}
+		}
+		await saveImapState(box.id, {
+			status: error ? 'error' : 'ok',
+			message: error ?? `${counts.mails} neue Mails`,
+			uidValidity: batch.uidValidity,
+			lastUid
+		});
+	} catch (e) {
+		counts.failed++;
+		await saveImapState(box.id, { status: 'error', message: shortServerError(e) });
+	} finally {
+		await session.close().catch(() => undefined);
+	}
+	return counts;
+}
+
 async function runPoll(ctx: RequestContext): Promise<PollResult> {
+	const own = await runOwnMailboxes(ctx);
 	const cfg = await loadInboxConfig();
 	if (!cfg.enabled) {
-		return { imported: 0, skipped: 0, failed: 0, message: 'Posteingang ist ausgeschaltet' };
+		return {
+			imported: own.mails,
+			skipped: own.skipped,
+			failed: own.failed,
+			message: own.boxes
+				? `${own.mails} Mails aus ${own.boxes} eigenen Postfächern übernommen${own.failed ? `, ${own.failed} Fehler` : ''}`
+				: 'Posteingang ist ausgeschaltet'
+		};
 	}
+	const catchAll = await runCatchAll(ctx, cfg);
+	return {
+		imported: catchAll.imported + own.mails,
+		skipped: catchAll.skipped + own.skipped,
+		failed: catchAll.failed + own.failed,
+		message: own.boxes
+			? `${catchAll.message}; ${own.mails} aus eigenen Postfächern`
+			: catchAll.message
+	};
+}
+
+/** Alle Postfächer mit eigenem IMAP-Server nacheinander (ein Fehler hält die anderen nicht auf) */
+async function runOwnMailboxes(
+	ctx: RequestContext
+): Promise<{ boxes: number; mails: number; skipped: number; failed: number }> {
+	const boxes = await imapMailboxes();
+	const total = { boxes: boxes.length, mails: 0, skipped: 0, failed: 0 };
+	if (!boxes.length) return total;
+	const environment = lazyEnvironment();
+	const imported: ImportedMail[] = [];
+	for (const box of boxes) {
+		const r = await pollOwnMailbox(box, environment, imported);
+		total.mails += r.mails;
+		total.skipped += r.skipped;
+		total.failed += r.failed;
+	}
+	if (imported.length) await notifyNewMail(imported, (await environment()).dir.entries);
+	if (total.mails || total.failed) {
+		await core.audit.logFromContext(ctx, 'messages.inbox.received', {
+			metadata: {
+				mails: total.mails,
+				rows: imported.length,
+				skipped: total.skipped,
+				failed: total.failed,
+				ownServers: true
+			}
+		});
+	}
+	return total;
+}
+
+/** Catch-all-Postfach: Mails den Postfächern zuordnen und danach auf dem Server verschieben */
+async function runCatchAll(ctx: RequestContext, cfg: InboxConfig): Promise<PollResult> {
 	const missing = missingConfig(cfg);
 	if (missing) throw errors.unavailable(missing);
 	const dir = await loadDirectory();

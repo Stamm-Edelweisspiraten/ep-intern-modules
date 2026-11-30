@@ -46,6 +46,21 @@
 	} from '../schemas';
 	import { BASE, COMPOSE_KEY, type ComposePreset, errorText, formatSize } from './helpers';
 
+	let {
+		query,
+		embedded = false,
+		onclose,
+		onsent
+	}: {
+		/** Abfrage wie in der URL (`reply=<id>[&mode=reply-all]`, `forward=<id>`); ohne = aus der Adresszeile */
+		query?: string;
+		/** Im Lesebereich des Posteingangs (ohne Rücklink und Seitenkopf) */
+		embedded?: boolean;
+		onclose?: () => void;
+		onsent?: (id: string) => void;
+	} = $props();
+	const urlParams = () => new URLSearchParams(query ?? location.search);
+
 	const permissions = $derived((page.data.permissions ?? []) as string[]);
 	/** Wer alle Mitglieder sehen darf, nutzt `/members`; Gruppenleitungen den eigenen Bereich `/led` */
 	const membersBase = $derived(
@@ -158,14 +173,14 @@
 		} catch {
 			// Auswahl nicht lesbar – leer starten
 		}
-		const action = new URLSearchParams(location.search).get('action');
+		const action = urlParams().get('action');
 		if (action && /^[0-9a-f-]{36}$/i.test(action)) actionId = action;
-		const fromUrl = new URLSearchParams(location.search).get('group');
+		const fromUrl = urlParams().get('group');
 		if (fromUrl && !groupIds.includes(fromUrl)) groupIds = [...groupIds, fromUrl];
 	}
 	/** Vorbelegung für Antworten/Weiterleiten aus dem Posteingang laden */
 	async function applyInboxPrefill(s: SendersResponse) {
-		const params = new URLSearchParams(location.search);
+		const params = urlParams();
 		const reply = params.get('reply');
 		const forward = params.get('forward');
 		const id = forward ?? reply;
@@ -192,7 +207,7 @@
 	);
 	const chosenSender = $derived(senders?.senders.find((s) => s.key === senderKey) ?? null);
 	const replyToPlaceholder = $derived(
-		senders?.inboxEnabled || senders?.replyToDefault === 'sender'
+		senders?.inboxEnabled || senders?.replyToDefault === 'sender' || chosenSender?.kind === 'extra'
 			? (chosenSender?.address ?? '')
 			: (senders?.accountEmail ?? chosenSender?.address ?? '')
 	);
@@ -541,7 +556,8 @@
 				body: form
 			});
 			toast.success('Nachricht wird gesendet');
-			location.assign(`${BASE}/${created.id}`);
+			if (onsent) onsent(created.id);
+			else location.assign(`${BASE}/${created.id}`);
 		} catch (e) {
 			formError = errorText(e, 'Die Nachricht konnte nicht gesendet werden.');
 			toast.error(formError);
@@ -551,20 +567,31 @@
 	}
 </script>
 
-<PageTitle title={pageTitle} />
+{#if !embedded}
+	<PageTitle title={pageTitle} />
+{/if}
 
-<div class="space-y-6">
-	<a
-		href={inboxRef ? `${BASE}/inbox/${inboxRef}` : BASE}
-		class="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-	>
-		<ArrowLeft class="size-4" />
-		{inboxRef ? 'Zur Nachricht' : 'Zum Posteingang'}
-	</a>
-	<PageHeader
-		title={pageTitle}
-		description="E-Mail an Mitglieder, Gruppen oder einzelne Adressen. Jede Person bekommt ihre eigene Mail – die Empfänger sehen einander nicht."
-	/>
+<div class={embedded ? 'space-y-4' : 'space-y-6'}>
+	{#if embedded}
+		<div class="flex items-center justify-between gap-2">
+			<h2 class="text-section">{pageTitle}</h2>
+			<Button variant="ghost" size="icon-sm" aria-label="Schließen" onclick={onclose}>
+				<X class="size-4" />
+			</Button>
+		</div>
+	{:else}
+		<a
+			href={inboxRef ? `${BASE}/inbox/${inboxRef}` : BASE}
+			class="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+		>
+			<ArrowLeft class="size-4" />
+			{inboxRef ? 'Zur Nachricht' : 'Zum Posteingang'}
+		</a>
+		<PageHeader
+			title={pageTitle}
+			description="E-Mail an Mitglieder, Gruppen oder einzelne Adressen. Jede Person bekommt ihre eigene Mail – die Empfänger sehen einander nicht."
+		/>
+	{/if}
 
 	{#if loading}
 		<LoadingState label="Lädt …" rows={4} />
@@ -1020,7 +1047,11 @@
 			<p class="text-sm text-destructive" role="alert">{formError}</p>
 		{/if}
 		<div class="flex flex-wrap justify-end gap-2">
-			<Button variant="outline" href={BASE}>Abbrechen</Button>
+			{#if onclose}
+				<Button variant="outline" onclick={onclose}>Abbrechen</Button>
+			{:else}
+				<Button variant="outline" href={BASE}>Abbrechen</Button>
+			{/if}
 			<Button onclick={askSend} disabled={busy}>
 				<Send class="size-4" />
 				{busy ? BUSY_SEND : 'Senden'}

@@ -172,6 +172,7 @@ let lager: ExtraMailbox;
 beforeAll(async () => {
 	setMailTransportForTests({ sendMail: async () => undefined });
 	setImapConnectorForTests(async () => ({
+		fetchNew: async () => ({ uidValidity: 1, messages: [] }),
 		fetch: async (limit) =>
 			imapBox
 				.slice(0, limit)

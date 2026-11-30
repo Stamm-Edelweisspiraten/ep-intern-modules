@@ -14,6 +14,7 @@
 	import ShieldCheck from '@lucide/svelte/icons/shield-check';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import Undo2 from '@lucide/svelte/icons/undo-2';
+	import X from '@lucide/svelte/icons/x';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { goto } from '$app/navigation';
@@ -45,7 +46,29 @@
 	import { BASE, errorText, formatDateTime, formatSize } from './helpers';
 	import MoveToFolderDialog from './MoveToFolderDialog.svelte';
 
-	let { params }: ModulePageProps = $props();
+	let {
+		params,
+		id: idProp,
+		embedded = false,
+		onleave,
+		onchanged,
+		oncompose,
+		onopen
+	}: Partial<ModulePageProps> & {
+		/** Nachricht (sonst aus der Route) */
+		id?: string;
+		/** Im Lesebereich des Posteingangs: ohne Rücklink/Seitentitel, Aktionen über Rückrufe */
+		embedded?: boolean;
+		/** statt zurück zur Liste zu navigieren (nach Löschen, Ungelesen, Spam, Zuordnen) */
+		onleave?: () => void;
+		/** Liste neu laden (gelesen, verschoben, wiederhergestellt …) */
+		onchanged?: () => void;
+		/** Antworten/Weiterleiten im Lesebereich (`reply=<id>[&mode=reply-all]` bzw. `forward=<id>`) */
+		oncompose?: (query: string) => void;
+		/** andere Mail des Verlaufs im Lesebereich öffnen */
+		onopen?: (id: string) => void;
+	} = $props();
+	const id = $derived(idProp ?? params?.id ?? '');
 
 	let mail = $state<InboxDetail | null>(null);
 	let loading = $state(true);
@@ -58,10 +81,11 @@
 		if (inFlight) return;
 		inFlight = true;
 		try {
-			mail = await apiFetch<InboxDetail>(`${BASE}/inbox/${params.id}`);
+			mail = await apiFetch<InboxDetail>(`${BASE}/inbox/${id}`);
 			loadError = '';
 			// Öffnen markiert als gelesen → Zähler der Seitenleiste nachziehen
 			void refreshNavBadges();
+			onchanged?.();
 		} catch (e) {
 			loadError = errorText(e, 'Die Nachricht konnte nicht geladen werden.');
 		} finally {
@@ -70,8 +94,11 @@
 		}
 	}
 	$effect(() => {
-		void params.id;
-		untrack(() => void load());
+		void id;
+		untrack(() => {
+			loading = true;
+			void load();
+		});
 	});
 
 	const backHref = $derived(
@@ -127,10 +154,15 @@
 			busy = false;
 		}
 	}
+	/** Zurück zur Liste (bzw. Lesebereich schließen) */
+	async function leave(href = backHref) {
+		if (onleave) onleave();
+		else await goto(href);
+	}
 	const label = (a: InboxAddress) => (a.name ? `${a.name} <${a.address}>` : a.address);
 	const recipientCount = $derived(mail ? mail.to.length + mail.cc.length : 0);
 	const fileUrl = (attachmentId: string, inline = false) =>
-		`/api/v1/modules/messages/inbox/${params.id}/attachments/${attachmentId}${inline ? '?inline=1' : ''}`;
+		`/api/v1/modules/messages/inbox/${id}/attachments/${attachmentId}${inline ? '?inline=1' : ''}`;
 	const viewable = (type: string) =>
 		/^image\/(png|jpe?g|gif|webp)$/.test(type) ||
 		type === 'application/pdf' ||
@@ -139,7 +171,7 @@
 	async function action(path: string, method: 'POST' | 'DELETE', done: string) {
 		busy = true;
 		try {
-			await apiFetch(`${BASE}/inbox/${params.id}${path}`, { method });
+			await apiFetch(`${BASE}/inbox/${id}${path}`, { method });
 			toast.success(done);
 			void refreshNavBadges();
 			return true;
@@ -151,10 +183,10 @@
 		}
 	}
 	async function markUnread() {
-		if (await action('/unread', 'POST', 'Als ungelesen markiert')) await goto(backHref);
+		if (await action('/unread', 'POST', 'Als ungelesen markiert')) await leave();
 	}
 	async function remove() {
-		if (await action('', 'DELETE', 'In den Papierkorb verschoben')) await goto(backHref);
+		if (await action('', 'DELETE', 'In den Papierkorb verschoben')) await leave();
 	}
 	async function restore() {
 		if (await action('/restore', 'POST', 'Wiederhergestellt')) await load();
@@ -176,7 +208,7 @@
 					: `Kein Spam${more}${res.remembered ? ' – Absender gilt als vertrauenswürdig' : ''}`
 			);
 			void refreshNavBadges();
-			if (spam) await goto(backHref.replace('&folder=spam', ''));
+			if (spam) await leave(backHref.replace('&folder=spam', ''));
 			else await load();
 		} catch (e) {
 			toast.error(errorText(e, 'Das hat nicht geklappt.'));
@@ -211,13 +243,13 @@
 		if (!target) return;
 		busy = true;
 		try {
-			const res = await apiFetch<{ visible: boolean }>(`${BASE}/inbox/${params.id}/assign`, {
+			const res = await apiFetch<{ visible: boolean }>(`${BASE}/inbox/${id}/assign`, {
 				method: 'POST',
 				body: JSON.stringify({ mailbox: target })
 			});
 			toast.success('Zugeordnet – die Empfänger*innen werden benachrichtigt');
 			if (res.visible) await load();
-			else await goto(`${BASE}?mailbox=unassigned`);
+			else await leave(`${BASE}?mailbox=unassigned`);
 		} catch (e) {
 			toast.error(errorText(e, 'Zuordnen nicht möglich.'));
 		} finally {
@@ -226,84 +258,115 @@
 	}
 </script>
 
-<PageTitle title={mail?.subject || 'Nachricht'} />
+{#if !embedded}
+	<PageTitle title={mail?.subject || 'Nachricht'} />
+{/if}
 
-<div class="space-y-6">
-	<a
-		href={backHref}
-		class="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-	>
-		<ArrowLeft class="size-4" />
-		{backLabel}
-	</a>
+{#snippet composeButton(
+	query: string,
+	variant: 'default' | 'outline',
+	Icon: typeof Reply,
+	text: string
+)}
+	{#if oncompose}
+		<Button {variant} onclick={() => oncompose(query)}><Icon class="size-4" /> {text}</Button>
+	{:else}
+		<Button {variant} href={`${BASE}/new?${query}`}><Icon class="size-4" /> {text}</Button>
+	{/if}
+{/snippet}
+
+<div class={embedded ? 'space-y-4' : 'space-y-6'}>
+	{#if !embedded}
+		<a
+			href={backHref}
+			class="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+		>
+			<ArrowLeft class="size-4" />
+			{backLabel}
+		</a>
+	{/if}
 
 	{#if loading}
 		<LoadingState label="Lädt …" rows={5} />
 	{:else if loadError || !mail}
 		<ErrorState message={loadError || 'Nachricht nicht gefunden.'} onretry={load} />
 	{:else}
-		<PageHeader title={mail.subject || '(kein Betreff)'}>
-			{#snippet actions()}
-				{#if mail}
-					{#if mail.canReply && !mail.deleted && !mail.spam}
-						<Button href={`${BASE}/new?reply=${mail.id}`}>
-							<Reply class="size-4" /> Antworten
-						</Button>
-						{#if recipientCount > 1}
-							<Button variant="outline" href={`${BASE}/new?reply=${mail.id}&mode=reply-all`}>
-								<ReplyAll class="size-4" /> Allen antworten
-							</Button>
-						{/if}
-						<Button variant="outline" href={`${BASE}/new?forward=${mail.id}`}>
-							<Forward class="size-4" /> Weiterleiten
-						</Button>
+		{#snippet headerActions()}
+			{#if mail}
+				{#if mail.canReply && !mail.deleted && !mail.spam}
+					{@render composeButton(`reply=${mail.id}`, 'default', Reply, 'Antworten')}
+					{#if recipientCount > 1}
+						{@render composeButton(
+							`reply=${mail.id}&mode=reply-all`,
+							'outline',
+							ReplyAll,
+							'Allen antworten'
+						)}
 					{/if}
-					{#if mail.spam && !mail.deleted}
-						<Button variant="outline" onclick={() => setSpam(false)} disabled={busy}>
-							<ShieldCheck class="size-4" /> Kein Spam
-						</Button>
-					{/if}
-					{#if mail.deleted}
-						<Button variant="outline" onclick={restore} disabled={busy}>
-							<Undo2 class="size-4" /> Wiederherstellen
-						</Button>
-					{:else}
-						<DropdownMenu.Root>
-							<DropdownMenu.Trigger>
-								{#snippet child({ props })}
-									<Button {...props} variant="outline" size="icon" aria-label="Weitere Aktionen">
-										<Ellipsis class="size-4" />
-									</Button>
-								{/snippet}
-							</DropdownMenu.Trigger>
-							<DropdownMenu.Content align="end">
-								<DropdownMenu.Item onSelect={markUnread} disabled={busy}>
-									<Mail class="size-4" /> Als ungelesen markieren
-								</DropdownMenu.Item>
-								{#if mail.mailboxKey !== 'unassigned' && !mail.spam}
-									<DropdownMenu.Item onSelect={openMove} disabled={busy}>
-										<FolderInput class="size-4" /> Verschieben nach …
-									</DropdownMenu.Item>
-								{/if}
-								{#if !mail.spam}
-									<DropdownMenu.Item onSelect={() => setSpam(true)} disabled={busy}>
-										<ShieldAlert class="size-4" /> Spam
-									</DropdownMenu.Item>
-								{/if}
-								<DropdownMenu.Separator />
-								<DropdownMenu.Item
-									class="text-destructive"
-									onSelect={() => (confirmDelete = true)}
-									disabled={busy}
-								>
-									<Trash2 class="size-4" /> In den Papierkorb
-								</DropdownMenu.Item>
-							</DropdownMenu.Content>
-						</DropdownMenu.Root>
-					{/if}
+					{@render composeButton(`forward=${mail.id}`, 'outline', Forward, 'Weiterleiten')}
 				{/if}
-			{/snippet}
-		</PageHeader>
+				{#if mail.spam && !mail.deleted}
+					<Button variant="outline" onclick={() => setSpam(false)} disabled={busy}>
+						<ShieldCheck class="size-4" /> Kein Spam
+					</Button>
+				{/if}
+				{#if mail.deleted}
+					<Button variant="outline" onclick={restore} disabled={busy}>
+						<Undo2 class="size-4" /> Wiederherstellen
+					</Button>
+				{:else}
+					<DropdownMenu.Root>
+						<DropdownMenu.Trigger>
+							{#snippet child({ props })}
+								<Button {...props} variant="outline" size="icon" aria-label="Weitere Aktionen">
+									<Ellipsis class="size-4" />
+								</Button>
+							{/snippet}
+						</DropdownMenu.Trigger>
+						<DropdownMenu.Content align="end">
+							<DropdownMenu.Item onSelect={markUnread} disabled={busy}>
+								<Mail class="size-4" /> Als ungelesen markieren
+							</DropdownMenu.Item>
+							{#if mail.mailboxKey !== 'unassigned' && !mail.spam}
+								<DropdownMenu.Item onSelect={openMove} disabled={busy}>
+									<FolderInput class="size-4" /> Verschieben nach …
+								</DropdownMenu.Item>
+							{/if}
+							{#if !mail.spam}
+								<DropdownMenu.Item onSelect={() => setSpam(true)} disabled={busy}>
+									<ShieldAlert class="size-4" /> Spam
+								</DropdownMenu.Item>
+							{/if}
+							<DropdownMenu.Separator />
+							<DropdownMenu.Item
+								class="text-destructive"
+								onSelect={() => (confirmDelete = true)}
+								disabled={busy}
+							>
+								<Trash2 class="size-4" /> In den Papierkorb
+							</DropdownMenu.Item>
+						</DropdownMenu.Content>
+					</DropdownMenu.Root>
+				{/if}
+				{#if embedded && onleave}
+					<Button variant="ghost" size="icon" aria-label="Lesebereich schließen" onclick={onleave}>
+						<X class="size-4" />
+					</Button>
+				{/if}
+			{/if}
+		{/snippet}
+		{#if embedded}
+			<div class="flex flex-wrap items-start justify-between gap-3">
+				<h2 class="min-w-0 text-section break-words">{mail.subject || '(kein Betreff)'}</h2>
+				<div class="flex flex-wrap items-center gap-2">{@render headerActions()}</div>
+			</div>
+		{:else}
+			<PageHeader title={mail.subject || '(kein Betreff)'}>
+				{#snippet actions()}
+					{@render headerActions()}
+				{/snippet}
+			</PageHeader>
+		{/if}
 
 		{#if mail.mailboxKey === 'unassigned'}
 			<Card.Root class="overflow-visible">
@@ -439,7 +502,10 @@
 					title="Inhalt der Nachricht"
 					srcdoc={mail.document}
 					sandbox="allow-popups allow-popups-to-escape-sandbox"
-					class="h-[60dvh] min-h-80 w-full resize-y rounded-md border bg-white"
+					class={cn(
+						'w-full resize-y rounded-md border bg-white',
+						embedded ? 'h-[55dvh] min-h-64' : 'h-[60dvh] min-h-80'
+					)}
 				></iframe>
 
 				{#if mail.attachments.length || mail.skippedAttachments.length}
@@ -502,6 +568,12 @@
 							<li>
 								<a
 									href={t.href}
+									onclick={(e) => {
+										if (onopen && t.direction === 'in' && !t.current) {
+											e.preventDefault();
+											onopen(t.id);
+										}
+									}}
 									class={cn(
 										'block rounded-md border px-3 py-2 text-sm hover:bg-muted',
 										t.current && 'border-primary bg-muted',

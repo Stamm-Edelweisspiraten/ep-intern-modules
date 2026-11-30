@@ -12,6 +12,7 @@ import {
 	listAliases,
 	listExtraMailboxes,
 	searchMailboxPrincipals,
+	testMailboxServers,
 	updateExtraMailbox
 } from './extra-mailbox.service';
 import {
@@ -50,7 +51,8 @@ export const mailboxAdminEndpoints: AnyApiEndpoint[] = [
 	defineEndpoint({
 		method: 'GET',
 		path: '/admin/principals',
-		summary: 'Freigabe-Suche für zusätzliche Postfächer (Gruppen, Mitglieder, Benutzer*innen)',
+		summary:
+			'Freigabe-Suche für zusätzliche Postfächer (Gruppen, Mitglieder, Benutzer*innen, Rollen)',
 		tags,
 		permission: PERM_MAILBOX_MANAGE,
 		rateLimit: PRINCIPAL_SEARCH_RATE_LIMIT,
@@ -89,13 +91,23 @@ export const mailboxAdminEndpoints: AnyApiEndpoint[] = [
 	defineEndpoint({
 		method: 'PATCH',
 		path: '/admin/mailboxes/:id',
-		summary: 'Zusätzliches Postfach ändern (Name, Adresse, Beschreibung, Freigaben)',
+		summary: 'Zusätzliches Postfach ändern (Name, Adresse, Beschreibung, Freigaben, IMAP/SMTP)',
 		tags,
 		permission: PERM_MAILBOX_MANAGE,
 		rateLimit: WRITE_LIMIT,
 		params: uuidParams,
 		body: extraMailboxUpdateInput,
 		handler: ({ ctx, params, body }) => updateExtraMailbox(ctx, params.id, body)
+	}),
+	defineEndpoint({
+		method: 'POST',
+		path: '/admin/mailboxes/:id/test',
+		summary: 'Gespeicherte IMAP-/SMTP-Verbindung des Postfachs prüfen (nichts wird verändert)',
+		tags,
+		permission: PERM_MAILBOX_MANAGE,
+		rateLimit: { limit: 10, windowSec: 60 },
+		params: uuidParams,
+		handler: ({ ctx, params }) => testMailboxServers(ctx, params.id)
 	}),
 	defineEndpoint({
 		method: 'DELETE',

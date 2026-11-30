@@ -31,6 +31,7 @@ import {
 	toIso,
 	validatePrincipals
 } from '$lib/sdk/server';
+import { openImap, verifySmtp } from './imap.client';
 import { extraKey, kindOf, UNASSIGNED } from './mailbox';
 import { loadMailboxDirectory, type MailboxEntry } from './mailbox.service';
 import {
@@ -43,11 +44,14 @@ import {
 	type ExtraMailboxUpdateInput,
 	type ExtraShareLevel,
 	type ExtraShareType,
+	type ImapServerInput,
 	MAX_ALIASES,
 	MAX_EXTRA_MAILBOXES,
 	type MailboxAlias,
+	type MailboxServerTest,
 	MODULE_ID,
-	PERM_SEND
+	PERM_SEND,
+	type SmtpServerInput
 } from './schemas';
 
 const mdb = () => moduleDb(MODULE_ID);
@@ -62,6 +66,22 @@ interface StoredShare {
 	level: ExtraShareLevel;
 }
 
+/** Gespeicherte Zugangsdaten eines Mailservers (Passwort verschlüsselt) */
+interface StoredServer {
+	host: string;
+	port: number;
+	secure: boolean;
+	user: string;
+	passwordEnc: string | null;
+}
+
+interface StoredImap extends StoredServer {
+	folder: string;
+	lastAt: string | null;
+	status: 'ok' | 'error' | null;
+	message: string | null;
+}
+
 interface ExtraRow {
 	id: string;
 	address: string;
@@ -69,6 +89,35 @@ interface ExtraRow {
 	description: string | null;
 	createdAt: string;
 	shares: StoredShare[];
+	imap: StoredImap | null;
+	smtp: StoredServer | null;
+}
+
+const crypt = () => core.crypto.forModule(MODULE_ID);
+
+function serverOf(r: Record<string, unknown>, prefix: 'imap' | 'smtp'): StoredServer | null {
+	const host = strOrNull(r[`${prefix}_host`]);
+	if (!host) return null;
+	return {
+		host,
+		port: Number(r[`${prefix}_port`]) || (prefix === 'imap' ? 993 : 587),
+		secure: r[`${prefix}_secure`] === true || r[`${prefix}_secure`] === 't',
+		user: txt(r[`${prefix}_user`]),
+		passwordEnc: strOrNull(r[`${prefix}_password_enc`])
+	};
+}
+
+function imapOf(r: Record<string, unknown>): StoredImap | null {
+	const base = serverOf(r, 'imap');
+	if (!base) return null;
+	const status = txt(r.imap_status);
+	return {
+		...base,
+		folder: txt(r.imap_folder) || 'INBOX',
+		lastAt: r.imap_last_at ? toIso(r.imap_last_at) : null,
+		status: status === 'ok' || status === 'error' ? status : null,
+		message: strOrNull(r.imap_message)
+	};
 }
 
 /** Text einer Zeile (`NULL` → leer) */
@@ -81,10 +130,7 @@ const levelOf = (v: unknown): ExtraShareLevel => (txt(v) === 'edit' ? 'edit' : '
 /** Alle zusätzlichen Postfächer mit Freigaben (eine Transaktion, keine Core-Dienste) */
 async function loadExtraRows(): Promise<ExtraRow[]> {
 	return mdb().transaction(async (tx) => {
-		const rows = await rowsOf(
-			tx,
-			sql`SELECT id, address, name, description, created_at FROM extra_mailboxes ORDER BY lower(name), address`
-		);
+		const rows = await rowsOf(tx, sql`SELECT * FROM extra_mailboxes ORDER BY lower(name), address`);
 		const shares = await rowsOf(
 			tx,
 			sql`SELECT mailbox_id, principal_type, principal_id, level FROM extra_mailbox_shares
@@ -102,7 +148,9 @@ async function loadExtraRows(): Promise<ExtraRow[]> {
 					type: txt(s.principal_type) as ExtraShareType,
 					id: txt(s.principal_id),
 					level: levelOf(s.level)
-				}))
+				})),
+			imap: imapOf(r),
+			smtp: serverOf(r, 'smtp')
 		}));
 	});
 }
@@ -212,6 +260,28 @@ async function toDtos(ctx: RequestContext, rows: ExtraRow[]): Promise<ExtraMailb
 		description: r.description,
 		createdAt: r.createdAt,
 		messages: counts.get(extraKey(r.id)) ?? 0,
+		imap: r.imap
+			? {
+					host: r.imap.host,
+					port: r.imap.port,
+					secure: r.imap.secure,
+					user: r.imap.user,
+					hasPassword: !!r.imap.passwordEnc,
+					folder: r.imap.folder,
+					lastAt: r.imap.lastAt,
+					status: r.imap.status,
+					message: r.imap.message
+				}
+			: null,
+		smtp: r.smtp
+			? {
+					host: r.smtp.host,
+					port: r.smtp.port,
+					secure: r.smtp.secure,
+					user: r.smtp.user,
+					hasPassword: !!r.smtp.passwordEnc
+				}
+			: null,
 		shares: r.shares.map((s) => {
 			const info = infos.get(`${s.type}:${s.id}`);
 			return {
@@ -288,11 +358,12 @@ export async function createExtraMailbox(
 			sql`INSERT INTO extra_mailboxes (id, address, name, description, created_by)
 				VALUES (${id}, ${input.address}, ${input.name}, ${input.description}, ${ctx.userId ?? null})`
 		);
+		await saveServers(tx, id, null, input);
 		await replaceObjectShares(tx, ctx, SHARES, id, input.shares);
 	});
 	await core.audit.logFromContext(ctx, 'messages.mailbox.created', {
 		target: id,
-		metadata: { shares: input.shares.length }
+		metadata: { shares: input.shares.length, imap: !!input.imap, smtp: !!input.smtp }
 	});
 	return getExtraMailbox(ctx, id);
 }
@@ -322,16 +393,224 @@ export async function updateExtraMailbox(
 				WHERE id = ${id} RETURNING id`
 		);
 		if (!res.length) throw errors.notFound('Postfach nicht gefunden');
+		await saveServers(tx, id, current, input);
 		if (input.shares) await replaceObjectShares(tx, ctx, SHARES, id, input.shares);
 	});
 	await core.audit.logFromContext(ctx, 'messages.mailbox.updated', {
 		target: id,
 		metadata: {
 			addressChanged,
+			serverChanged: input.imap !== undefined || input.smtp !== undefined,
 			...(input.shares ? { shares: input.shares.length } : {})
 		}
 	});
 	return getExtraMailbox(ctx, id);
+}
+
+// --- Eigene Mailserver (IMAP-Abruf, SMTP-Versand) ----------------------------------------------
+
+/**
+ * Neues verschlüsseltes Passwort: eingegeben → verschlüsseln; leer → bisheriges behalten, aber nur wenn
+ * Server, Port und Benutzer gleich bleiben (sonst verworfen, damit es nie an einen anderen Server geht).
+ */
+function passwordFor(
+	input: { host: string; port: number; user: string; password?: string },
+	stored: StoredServer | null
+): string | null {
+	if (input.password) return crypt().encrypt(input.password);
+	if (!stored?.passwordEnc) return null;
+	const same =
+		stored.host.toLowerCase() === input.host.toLowerCase() &&
+		stored.port === input.port &&
+		stored.user === input.user;
+	return same ? stored.passwordEnc : null;
+}
+
+/** IMAP/SMTP-Spalten schreiben (`undefined` = unverändert, `null` = entfernen) */
+async function saveServers(
+	tx: Tx,
+	id: string,
+	current: ExtraRow | null,
+	input: { imap?: ImapServerInput | null; smtp?: SmtpServerInput | null }
+): Promise<void> {
+	if (input.imap !== undefined) {
+		const i = input.imap;
+		const old = current?.imap ?? null;
+		// anderer Server/Benutzer/Ordner → von vorn lesen (Doppelimport-Schutz verhindert Duplikate)
+		const sameBox =
+			!!i &&
+			!!old &&
+			old.host.toLowerCase() === i.host.toLowerCase() &&
+			old.port === i.port &&
+			old.user === i.user &&
+			old.folder === i.folder;
+		await tx.execute(
+			sql`UPDATE extra_mailboxes SET
+					imap_host = ${i?.host ?? null}, imap_port = ${i?.port ?? null}, imap_secure = ${i?.secure ?? null},
+					imap_user = ${i?.user ?? null}, imap_password_enc = ${i ? passwordFor(i, old) : null},
+					imap_folder = ${i?.folder ?? null},
+					imap_uid_validity = CASE WHEN ${sameBox} THEN imap_uid_validity END,
+					imap_last_uid = CASE WHEN ${sameBox} THEN imap_last_uid END,
+					imap_status = CASE WHEN ${sameBox} THEN imap_status END,
+					imap_message = CASE WHEN ${sameBox} THEN imap_message END,
+					imap_last_at = CASE WHEN ${sameBox} THEN imap_last_at END
+				WHERE id = ${id}`
+		);
+	}
+	if (input.smtp !== undefined) {
+		const s = input.smtp;
+		await tx.execute(
+			sql`UPDATE extra_mailboxes SET
+					smtp_host = ${s?.host ?? null}, smtp_port = ${s?.port ?? null}, smtp_secure = ${s?.secure ?? null},
+					smtp_user = ${s ? s.user || null : null},
+					smtp_password_enc = ${s ? passwordFor(s, current?.smtp ?? null) : null}
+				WHERE id = ${id}`
+		);
+	}
+}
+
+/** Entschlüsseltes Passwort (nicht entschlüsselbar → leer, z. B. nach Schlüsselwechsel) */
+function plainPassword(enc: string | null): string {
+	if (!enc) return '';
+	try {
+		return crypt().decrypt(enc) ?? '';
+	} catch {
+		return '';
+	}
+}
+
+/** Kurze Fehlermeldung ohne Zugangsdaten */
+export function shortServerError(e: unknown): string {
+	const raw = e instanceof Error ? e.message : String(e);
+	return raw.replace(/\s+/g, ' ').trim().slice(0, 200) || 'unbekannter Fehler';
+}
+
+/** Postfach mit eigenem IMAP-Abruf (für den Job), Passwort entschlüsselt */
+export interface ImapMailbox {
+	id: string;
+	key: string;
+	name: string;
+	address: string;
+	host: string;
+	port: number;
+	secure: boolean;
+	user: string;
+	password: string;
+	folder: string;
+	uidValidity: number | null;
+	lastUid: number;
+}
+
+/** Postfächer mit eigenem IMAP (und Passwort), am längsten nicht abgerufene zuerst */
+export async function imapMailboxes(): Promise<ImapMailbox[]> {
+	const rows = await mdb().transaction((tx) =>
+		rowsOf(
+			tx,
+			sql`SELECT * FROM extra_mailboxes WHERE imap_host IS NOT NULL AND imap_password_enc IS NOT NULL
+				ORDER BY imap_last_at NULLS FIRST, id`
+		)
+	);
+	return rows.map((r) => {
+		const imap = imapOf(r)!;
+		return {
+			id: txt(r.id),
+			key: extraKey(txt(r.id)),
+			name: txt(r.name),
+			address: txt(r.address),
+			host: imap.host,
+			port: imap.port,
+			secure: imap.secure,
+			user: imap.user,
+			password: plainPassword(imap.passwordEnc),
+			folder: imap.folder,
+			uidValidity: r.imap_uid_validity == null ? null : Number(r.imap_uid_validity),
+			lastUid: Number(r.imap_last_uid ?? 0)
+		};
+	});
+}
+
+/** Stand des Abrufs eines Postfachs merken (`uidValidity`/`lastUid` nur, wenn angegeben) */
+export async function saveImapState(
+	id: string,
+	state: { status: 'ok' | 'error'; message: string; uidValidity?: number; lastUid?: number }
+): Promise<void> {
+	await bestEffort('messages.mailbox.imap-state', () =>
+		mdb().transaction((tx) =>
+			tx.execute(
+				sql`UPDATE extra_mailboxes SET imap_last_at = now(), imap_status = ${state.status},
+						imap_message = ${state.message},
+						imap_uid_validity = COALESCE(${state.uidValidity ?? null}::bigint, imap_uid_validity),
+						imap_last_uid = COALESCE(${state.lastUid ?? null}::bigint, imap_last_uid)
+					WHERE id = ${id}`
+			)
+		)
+	);
+}
+
+/**
+ * SMTP-Zugangsdaten für den Versand aus einem Zusatzpostfach (`extra:<id>`), sonst `undefined`
+ * (= Mailserver des Stamms).
+ */
+export async function smtpForSender(
+	senderKey: string | null | undefined
+): Promise<
+	{ host: string; port: number; secure: boolean; user: string; password: string } | undefined
+> {
+	if (!senderKey?.startsWith('extra:')) return undefined;
+	const id = senderKey.slice('extra:'.length);
+	const [r] = await mdb().transaction((tx) =>
+		rowsOf(
+			tx,
+			sql`SELECT smtp_host, smtp_port, smtp_secure, smtp_user, smtp_password_enc
+				FROM extra_mailboxes WHERE id = ${id}`
+		)
+	);
+	const smtp = r ? serverOf(r, 'smtp') : null;
+	if (!smtp) return undefined;
+	const { passwordEnc, ...rest } = smtp;
+	return { ...rest, password: plainPassword(passwordEnc) };
+}
+
+/** Gespeicherte Verbindungen prüfen (IMAP: anmelden + Ordner öffnen, SMTP: anmelden); nichts wird verändert */
+export async function testMailboxServers(
+	ctx: RequestContext,
+	id: string
+): Promise<MailboxServerTest> {
+	const row = (await loadExtraRows()).find((r) => r.id === id);
+	if (!row) throw errors.notFound('Postfach nicht gefunden');
+	const result: MailboxServerTest = { imap: null, smtp: null };
+	if (row.imap) {
+		const i = row.imap;
+		try {
+			const session = await openImap({
+				host: i.host,
+				port: i.port,
+				secure: i.secure,
+				user: i.user,
+				password: plainPassword(i.passwordEnc),
+				folder: i.folder,
+				processedFolder: ''
+			});
+			await session.close().catch(() => undefined);
+			result.imap = { ok: true, message: `Angemeldet, Ordner „${i.folder}“ geöffnet` };
+		} catch (e) {
+			result.imap = { ok: false, message: shortServerError(e) };
+		}
+	}
+	if (row.smtp) {
+		const { passwordEnc, ...s } = row.smtp;
+		try {
+			await verifySmtp({ ...s, password: plainPassword(passwordEnc) });
+			result.smtp = { ok: true, message: 'Anmeldung am SMTP-Server erfolgreich' };
+		} catch (e) {
+			result.smtp = { ok: false, message: shortServerError(e) };
+		}
+	}
+	await core.audit.logFromContext(ctx, 'messages.mailbox.tested', {
+		target: id,
+		metadata: { imap: result.imap?.ok ?? null, smtp: result.smtp?.ok ?? null }
+	});
+	return result;
 }
 
 /**
@@ -393,7 +672,7 @@ export async function deleteExtraMailbox(
 	return { deleted: true, movedMessages: result.moved, deletedAliases: result.aliases };
 }
 
-/** Freigabe-Suche der Verwaltung: Gruppen, Mitglieder, Benutzer*innen */
+/** Freigabe-Suche der Verwaltung: Gruppen, Mitglieder, Benutzer*innen, Rollen */
 export function searchMailboxPrincipals(
 	ctx: RequestContext,
 	search: string

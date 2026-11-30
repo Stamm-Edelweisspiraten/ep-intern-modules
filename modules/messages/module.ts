@@ -4,7 +4,7 @@ import { messagesAssist } from './assist';
 import pkg from './atrium-module.json';
 import { contactEndpoints } from './contact.endpoints';
 import { cleanup, resumeDeliveries } from './delivery.service';
-import { cleanupInbox, loadInboxConfig, pollInbox } from './inbound.service';
+import { cleanupInbox, pollInbox } from './inbound.service';
 import { inboxEndpoints } from './inbox.endpoints';
 import { unreadTotal } from './inbox.service';
 import { NOTIFY_NEW, NOTIFY_REPLIED, notificationScopesFor } from './inbox-notify.service';
@@ -16,6 +16,7 @@ import m0003 from './migrations/0003_inbox.sql?raw';
 import m0004 from './migrations/0004_inbox_folders.sql?raw';
 import m0005 from './migrations/0005_spam.sql?raw';
 import m0006 from './migrations/0006_extra_mailboxes.sql?raw';
+import m0007 from './migrations/0007_mailbox_servers.sql?raw';
 import { onMemberDeleted, onUserDeleted, subjectExport } from './privacy';
 import {
 	INBOX_RETENTION_DEFAULT,
@@ -102,7 +103,8 @@ export default defineModule({
 		{ name: '0003_inbox', sql: m0003 },
 		{ name: '0004_inbox_folders', sql: m0004 },
 		{ name: '0005_spam', sql: m0005 },
-		{ name: '0006_extra_mailboxes', sql: m0006 }
+		{ name: '0006_extra_mailboxes', sql: m0006 },
+		{ name: '0007_mailbox_servers', sql: m0007 }
 	],
 	settings: [
 		{
@@ -249,10 +251,10 @@ export default defineModule({
 		},
 		{
 			id: 'inbox-poll',
-			summary: 'Catch-all-Postfach abrufen und Mails den Postfächern zuordnen',
+			summary: 'Catch-all-Postfach und Postfächer mit eigenem IMAP-Server abrufen',
 			schedule: { everyMinutes: 1 },
 			run: async (ctx) => {
-				if (!(await loadInboxConfig()).enabled) return 'Posteingang ist ausgeschaltet';
+				// Catch-all (falls an) und Zusatzpostfächer mit eigenem IMAP-Server
 				return (await pollInbox(ctx)).message;
 			}
 		},

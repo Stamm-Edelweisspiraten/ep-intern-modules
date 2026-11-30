@@ -29,7 +29,7 @@
 		type MailboxAlias
 	} from '../schemas';
 	import ExtraMailboxDialog from './ExtraMailboxDialog.svelte';
-	import { BASE, errorText } from './helpers';
+	import { BASE, errorText, formatDateTime } from './helpers';
 
 	let tab = $state<'mailboxes' | 'aliases'>('mailboxes');
 
@@ -207,8 +207,9 @@
 
 	<Alert.Root variant="info">
 		<Alert.Description>
-			Alle Adressen müssen beim Mailserver im Catch-all-Postfach ankommen, das der Posteingang
-			abruft. Zugriff auf ein Postfach haben nur Konten mit dem Recht „Nachrichten senden“.
+			Postfächer ohne eigenen Server bekommen ihre Mails über das Catch-all-Postfach; mit eigenem
+			IMAP-Server werden sie direkt abgerufen, mit eigenem SMTP-Server auch darüber gesendet.
+			Zugriff auf ein Postfach haben nur Konten mit dem Recht „Nachrichten senden“.
 		</Alert.Description>
 	</Alert.Root>
 
@@ -233,6 +234,7 @@
 					<Table.Row>
 						<Table.Head>Name</Table.Head>
 						<Table.Head>Adresse</Table.Head>
+						<Table.Head>Verbindung</Table.Head>
 						<Table.Head>Zugriff</Table.Head>
 						<Table.Head class="text-right">Mails</Table.Head>
 						<Table.Head class="w-10"><span class="sr-only">Aktionen</span></Table.Head>
@@ -250,6 +252,25 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="break-all">{m.address}</Table.Cell>
+						<Table.Cell>
+							<div class="flex flex-wrap gap-1">
+								{#if m.imap}
+									<Badge
+										variant={m.imap.status === 'error' ? 'destructive' : 'secondary'}
+										title={m.imap.message
+											? `${m.imap.message}${m.imap.lastAt ? ` (${formatDateTime(m.imap.lastAt)})` : ''}`
+											: 'Noch nicht abgerufen'}
+									>
+										IMAP {m.imap.host}{m.imap.status === 'error' ? ' · Fehler' : ''}
+									</Badge>
+								{:else}
+									<Badge variant="outline">Catch-all</Badge>
+								{/if}
+								{#if m.smtp}
+									<Badge variant="secondary">SMTP {m.smtp.host}</Badge>
+								{/if}
+							</div>
+						</Table.Cell>
 						<Table.Cell>
 							{#if m.shares.length === 0}
 								<span class="text-xs text-muted-foreground">Niemand</span>
