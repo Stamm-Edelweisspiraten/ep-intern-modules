@@ -442,6 +442,8 @@ export interface SendersResponse {
 	layoutDefault: MessageLayout;
 	/** Hinweis zur Zustellbarkeit (z. B. Absender-Domain ≠ Mailserver-Domain), sonst `null` */
 	deliverabilityHint: string | null;
+	/** Modul „Mitglieder & Gruppen“ aktiv: Mitglieder und Gruppen als Empfänger wählbar */
+	membersEnabled: boolean;
 	/** Posteingang aktiv: Antworten gehen standardmäßig an die Absenderadresse */
 	inboxEnabled: boolean;
 }

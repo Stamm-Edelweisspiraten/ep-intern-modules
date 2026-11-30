@@ -83,8 +83,8 @@ export async function loadOwnDomains(): Promise<Set<string>> {
  */
 async function loadKnownSenders(): Promise<Set<string>> {
 	const known = new Set<string>();
-	const members = await core.modules.use<MembersService>('members', MODULE_ID);
-	for (const c of await members.listMemberContacts({ limit: 1000 })) {
+	const members = await core.modules.useOptional<MembersService>('members', MODULE_ID);
+	for (const c of (await members?.listMemberContacts({ limit: 1000 })) ?? []) {
 		for (const e of c.emails) known.add(e.trim().toLowerCase());
 	}
 	const accounts = await core.users.byIds(system(), await core.permissions.usersWith(PERM_SEND), {

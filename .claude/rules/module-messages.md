@@ -6,8 +6,8 @@ paths: ["modules/messages/**", "tests/**/messages*", "scripts/seed-demo-inbox.mj
 
 E-Mails an Mitglieder, Gruppen und frei eingegebene Adressen aus dem Intern-Bereich: Rich-Text-Editor, mehrere Anhänge, wählbarer Absender
 (persönlich `vorname.nachname@domain`, Funktions-Adressen der eigenen Ämter, Gruppen-Adresse, Stamm-Adresse),
-Einzelversand je Empfänger im Hintergrund, Verlauf mit Status je Empfänger, **Posteingang** (Catch-all per IMAP, siehe unten). Schema `mod_messages`, Version 1.9.0,
-`dependencies: ['members']`, `optionalDependencies: ['offices']`. Navigation „Nachrichten“ (Icon `mail`, `order` 70) und „Postfächer“ (`admin: true`, Verwaltung, siehe unten).
+Einzelversand je Empfänger im Hintergrund, Verlauf mit Status je Empfänger, **Posteingang** (Catch-all per IMAP, siehe unten). Schema `mod_messages`, Version 1.10.0,
+keine festen Abhängigkeiten, `optionalDependencies: ['members', 'offices']` (seit 1.10.0 ist auch `members` optional, siehe unten). Navigation „Nachrichten“ (Icon `mail`, `order` 70) und „Postfächer“ (`admin: true`, Verwaltung, siehe unten).
 
 ## Dateien (`modules/messages/`)
 | Datei | Inhalt |
@@ -425,3 +425,10 @@ Nutzerwunsch: bestehende Postfächer mit tausenden Mails sollen schnell übernom
   nicht serverseitig).
 - Mobil (< `lg`): Menü-Knopf links vom Titel öffnet die **komplette Seitenleiste** als Schublade von links (Ansichten, Postfächer, Ordner, Kategorien,
   Werkzeuge) statt nur des Baums; „N ungelesen“ erst ab `sm`.
+
+## Ohne „Mitglieder & Gruppen“ nutzbar (2026-11-30, v1.10.0, keine Migration)
+Nutzerwunsch: Nachrichten auch einzeln nutzen. `members` ist nur noch `optionalDependencies` (`core.modules.useOptional`).
+Ohne das Modul: persönliche Adresse aus dem Kontonamen, keine Gruppen-Absender/-Postfächer, Spam ohne Mitglieder-Adressen als bekannte Absender,
+Probestunden-Anfragen ins Stamm-Postfach; Empfänger nur freie Adressen (`memberIds`/`groupIds` → 404 `module_disabled`).
+`SendersResponse.membersEnabled` → `ComposePage` sucht keine Mitglieder/Gruppen und zeigt den Platzhalter „E-Mail-Adresse …“.
+Test `tests/integration/messages-standalone.test.ts` (Modul allein registriert).

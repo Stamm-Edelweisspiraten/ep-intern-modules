@@ -3,14 +3,12 @@
 	"id": "messages",
 	"name": "Nachrichten",
 	"description": "E-Mails an Mitglieder und Gruppen mit Editor, Anhängen und wählbarem Absender; Posteingang für Antworten (Catch-all per IMAP)",
-	"version": "1.9.0",
+	"version": "1.10.0",
 	"core": ">=2.0.0-0 <3.0.0",
-	"dependencies": {
+	"optionalDependencies": {
 		"members": {
 			"version": "^1.14.0"
-		}
-	},
-	"optionalDependencies": {
+		},
 		"offices": {
 			"version": "^1.2.0"
 		}
