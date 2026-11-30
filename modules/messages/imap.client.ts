@@ -263,7 +263,9 @@ async function connectAccount(config: ImapAccountConfig): Promise<ImapAccount> {
 		uids: (path) =>
 			inFolder(path, async () => {
 				const box = client.mailbox;
-				const found = await client.search({ all: true }, { uid: true });
+				// als gelöscht markierte (noch nicht entfernte) Mails zählen nicht – manche Programme verschieben per
+				// COPY und \\Deleted
+				const found = await client.search({ deleted: false }, { uid: true });
 				return {
 					uidValidity: Number(box ? box.uidValidity : 0),
 					uids: (Array.isArray(found) ? found : []).sort((a, b) => a - b)

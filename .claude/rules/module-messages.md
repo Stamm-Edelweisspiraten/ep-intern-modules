@@ -406,3 +406,13 @@ Nutzerwunsch: bestehende Postfächer mit tausenden Mails sollen schnell übernom
 - `pollSoon` und die Fortsetzung sind in Tests abschaltbar (`setContinueDelayForTests(null)`), Stapel/Budget über `setSyncLimitsForTests`.
 - **Tests**: großes Postfach (250 Mails: neueste zuerst, Fortschritt, „Ganz neu“ während des Imports, Gelesen übernommen, kein Spam), Gelesen/Stern in
   beide Richtungen inkl. Öffnen.
+- **Robustheit (Review vor dem Merge)**: `relocate` setzt Ordner/Papierkorb/Archiv/Spam nur bei einem echten Umzug um (bisheriger Ort bekannt und
+  anders, oder `imap_uid = -1` = vom Abgleich als verschwunden in den Papierkorb gelegt); der erste Treffer nach Update/neuen UIDs ergänzt nur.
+  Kopien derselben Message-ID in anderen Ordnern verschieben die Mail nicht (UIDs aller Ordner werden vorab geholt; liegt die bekannte Mail noch an
+  ihrem Ort, ist die neue nur eine Kopie). Mit `\Deleted` markierte Mails zählen nicht als vorhanden. `imap_skip_uids`: in der App aufgeräumte Mails
+  (Aufbewahrung, Papierkorb) mit Server-Ort werden nicht erneut importiert (beim Ordner-Löschen unter neuer UID mitgenommen, bei verschwundenem Ordner/
+  neuen UIDs geleert). Fehlender Inhalt beim Abruf = Fehler (nächster Durchgang). App → Server liest den Server-Ort erst unter der Sperre;
+  Mail mit Ort, aber ohne UID (nach Verschieben ohne UIDPLUS) → 409 statt stiller Abweichung. Sonderordner des Servers (`INBOX`, SPECIAL-USE wie
+  Gesendet/Papierkorb) lassen sich nicht löschen/umbenennen (422). Ordner-Löschen nimmt auch zu tiefe Server-Unterordner mit. Umbenennen zählt
+  Zeichen in SQL (`char_length`, Emoji). Anlegen prüft unter der Sperre, ob der Abgleich den Ordner schon angelegt hat. Gelesen/Stern gehen im
+  Hintergrund an den Server (Fehler nur protokolliert, kein erneuter Versuch). Entwürfe: Senden/Verwerfen warten auf ein laufendes Speichern.

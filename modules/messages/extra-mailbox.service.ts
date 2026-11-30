@@ -462,6 +462,7 @@ async function saveServers(
 			// anderes Postfach: Abgleich beginnt von vorn (Mails werden über die Message-ID wiedererkannt)
 			const key = extraKey(id);
 			await tx.execute(sql`DELETE FROM imap_folder_state WHERE mailbox_key = ${key}`);
+			await tx.execute(sql`DELETE FROM imap_skip_uids WHERE mailbox_key = ${key}`);
 			await tx.execute(
 				sql`UPDATE inbox_messages SET imap_path = NULL, imap_uid = NULL WHERE mailbox_key = ${key}`
 			);
@@ -666,6 +667,7 @@ export async function deleteExtraMailbox(
 		}
 		await tx.execute(sql`DELETE FROM inbox_folders WHERE mailbox_key = ${key}`);
 		await tx.execute(sql`DELETE FROM imap_folder_state WHERE mailbox_key = ${key}`);
+		await tx.execute(sql`DELETE FROM imap_skip_uids WHERE mailbox_key = ${key}`);
 		const aliases = await rowsOf(
 			tx,
 			sql`DELETE FROM mailbox_aliases WHERE target_key = ${key} RETURNING id`

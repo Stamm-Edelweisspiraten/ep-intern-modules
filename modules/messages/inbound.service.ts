@@ -264,6 +264,7 @@ export async function importOne(
 	const from = parsed.from ?? { address: 'unbekannt@invalid', name: null };
 	const receivedAt = (parsed.date ?? new Date()).toISOString();
 
+	let added = 0;
 	for (const target of targets) {
 		const loc = target.location;
 		const exists = await mdb().transaction((tx) =>
@@ -339,6 +340,7 @@ export async function importOne(
 			await removePaths(files.stored.map((a) => a.path));
 			continue;
 		}
+		added++;
 		imported.push({
 			id,
 			mailboxKey: target.key,
@@ -353,7 +355,8 @@ export async function importOne(
 				(!loc || (loc.notify && !loc.spam && !loc.trash && loc.seenBy.length === 0))
 		});
 	}
-	return 'imported';
+	// schon vorhanden (Doppelimport): nicht als neu zählen
+	return added || targets.length === 0 ? 'imported' : 'skipped';
 }
 
 /**
@@ -361,15 +364,25 @@ export async function importOne(
  * folgen dem Server-Ordner.
  */
 export async function relocate(id: string, loc: MailLocation): Promise<void> {
+	// Nur ein echter Umzug auf dem Server (bisheriger Ort bekannt und anders) setzt Ordner, Papierkorb, Archiv und
+	// Spam um. Der erste Treffer (z. B. nach dem Update oder neuen UIDs) ergänzt nur – sonst kämen in der App
+	// gelöschte, archivierte oder als Spam markierte Mails zurück. (Alle Ausdrücke sehen die alten Werte.)
+	// UID −1: vom Abgleich als verschwunden in den Papierkorb gelegt → Wiederauftauchen gilt als Umzug
+	const moved = sql`((imap_path IS NOT NULL AND imap_path <> ${loc.path}) OR imap_uid = -1)`;
 	await mdb().transaction((tx) =>
 		tx.execute(
 			sql`UPDATE inbox_messages SET imap_path = ${loc.path}, imap_uid = ${loc.uid},
-					folder_id = ${loc.folderId},
-					deleted_at = CASE WHEN ${loc.trash} THEN COALESCE(deleted_at, now()) ELSE NULL END,
-					archived_at = CASE WHEN ${loc.archive} THEN COALESCE(archived_at, now()) ELSE NULL END,
-					spam = CASE WHEN ${loc.spam} THEN true WHEN spam_source IN ('server', 'user') THEN false ELSE spam END,
+					folder_id = CASE WHEN ${moved} OR (imap_path IS NULL AND folder_id IS NULL) THEN ${loc.folderId}
+						ELSE folder_id END,
+					deleted_at = CASE WHEN ${loc.trash} THEN COALESCE(deleted_at, now())
+						WHEN ${moved} THEN NULL ELSE deleted_at END,
+					archived_at = CASE WHEN ${loc.archive} THEN COALESCE(archived_at, now())
+						WHEN ${moved} THEN NULL ELSE archived_at END,
+					spam = CASE WHEN ${loc.spam} THEN true
+						WHEN ${moved} AND spam_source IN ('server', 'user') THEN false ELSE spam END,
 					spam_source = CASE WHEN ${loc.spam} AND NOT spam THEN 'server'
-						WHEN NOT ${loc.spam} AND spam_source IN ('server', 'user') THEN NULL ELSE spam_source END
+						WHEN ${moved} AND NOT ${loc.spam} AND spam_source IN ('server', 'user') THEN NULL
+						ELSE spam_source END
 				WHERE id = ${id}`
 		)
 	);
@@ -539,6 +552,13 @@ export async function cleanupInbox(): Promise<string> {
 			tx,
 			sql`SELECT a.storage_path FROM inbox_attachments a JOIN inbox_messages i ON i.id = a.inbox_message_id
 				WHERE ${expired}`
+		);
+		// Mails mit Server-Ort merken, sonst holte der nächste Abgleich sie erneut (sie liegen ja noch dort)
+		await tx.execute(
+			sql`INSERT INTO imap_skip_uids (mailbox_key, path, uid)
+				SELECT i.mailbox_key, i.imap_path, i.imap_uid FROM inbox_messages i
+				WHERE (${expired}) AND i.imap_path IS NOT NULL AND i.imap_uid > 0
+				ON CONFLICT DO NOTHING`
 		);
 		const gone = await rowsOf(
 			tx,

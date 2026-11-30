@@ -60,6 +60,8 @@ export function setSyncLimitsForTests(next: Partial<typeof limits> | null): void
 /** Ordner, deren Mails Kopien aus anderen Ordnern sind oder die nicht in die App gehören */
 const SKIPPED_USES = new Set(['\\Drafts', '\\All', '\\Flagged', '\\Important']);
 const SENT_NAME = 'Gesendet (Server)';
+/** `imap_uid` einer Mail, die auf dem Server verschwunden ist (Ort behalten: taucht sie wieder auf, gilt das als Umzug) */
+export const VANISHED_UID = -1;
 
 // --- Sperre je Postfach ------------------------------------------------------------------------
 
@@ -201,6 +203,10 @@ async function syncFolders(
 					sql`DELETE FROM imap_folder_state WHERE mailbox_key = ${key}
 						AND path NOT IN (${inList([...serverPaths])})`
 				);
+				await tx.execute(
+					sql`DELETE FROM imap_skip_uids WHERE mailbox_key = ${key}
+						AND path NOT IN (${inList([...serverPaths])})`
+				);
 			}
 		}
 	});
@@ -261,6 +267,8 @@ interface RunContext {
 	error: string | null;
 	/** auf dem Server verschwundene Mails (erst am Ende auswerten – sie können in einem späteren Ordner auftauchen) */
 	vanished: { id: string; path: string; uid: number }[];
+	/** UIDVALIDITY und UIDs aller abgeglichenen Ordner (vorab geholt: liegt eine bekannte Mail noch an ihrem Ort?) */
+	server: Map<string, { uidValidity: number; uids: number[]; set: Set<number> }>;
 }
 
 function locationOf(
@@ -291,7 +299,7 @@ function locationOf(
  */
 async function syncFolder(run: RunContext, path: string): Promise<number> {
 	const key = run.box.key;
-	const { uidValidity, uids } = await run.account.uids(path);
+	const { uidValidity, uids } = run.server.get(path)!;
 	const state = await mdb().transaction(async (tx) => {
 		const [row] = await rowsOf(
 			tx,
@@ -307,16 +315,25 @@ async function syncFolder(run: RunContext, path: string): Promise<number> {
 			await tx.execute(
 				sql`UPDATE inbox_messages SET imap_uid = NULL WHERE mailbox_key = ${key} AND imap_path = ${path}`
 			);
+			await tx.execute(
+				sql`DELETE FROM imap_skip_uids WHERE mailbox_key = ${key} AND path = ${path}`
+			);
 		}
+		// In der App aufgeräumte Mails (Aufbewahrung, Papierkorb): nicht erneut importieren
+		const skipped = await rowsOf(
+			tx,
+			sql`SELECT uid FROM imap_skip_uids WHERE mailbox_key = ${key} AND path = ${path}`
+		);
 		const known = await rowsOf(
 			tx,
 			sql`SELECT id, imap_uid, imap_seen, imap_flagged FROM inbox_messages
-				WHERE mailbox_key = ${key} AND imap_path = ${path} AND imap_uid IS NOT NULL`
+				WHERE mailbox_key = ${key} AND imap_path = ${path} AND imap_uid > 0`
 		);
 		const flag = (v: unknown) => (v == null ? null : v === true || v === 't');
 		return {
 			last,
 			low,
+			skipped: skipped.map((r) => Number(r.uid)),
 			known: known.map((k) => ({
 				id: String(k.id),
 				uid: Number(k.imap_uid),
@@ -329,7 +346,16 @@ async function syncFolder(run: RunContext, path: string): Promise<number> {
 	for (const k of state.known) {
 		if (!onServer.has(k.uid)) run.vanished.push({ id: k.id, path, uid: k.uid });
 	}
-	const knownUids = new Set(state.known.map((k) => k.uid));
+	const knownUids = new Set([...state.known.map((k) => k.uid), ...state.skipped]);
+	const goneSkips = state.skipped.filter((u) => !onServer.has(u));
+	if (goneSkips.length) {
+		await mdb().transaction((tx) =>
+			tx.execute(
+				sql`DELETE FROM imap_skip_uids WHERE mailbox_key = ${key} AND path = ${path}
+					AND uid IN (${inList(goneSkips)})`
+			)
+		);
+	}
 	if (state.known.length) await syncFlags(run, path, state.known);
 	// Erstabgleich: alles bis zur höchsten UID ist Bestand (rückwärts, ohne Benachrichtigung)
 	const initial = state.low === null;
@@ -389,16 +415,23 @@ async function importChunk(
 		const byUid = new Map(envelopes.map((e) => [e.uid, e]));
 		const ids = new Map(envelopes.map((e) => [e.uid, messageIds(e.messageId)[0] ?? null] as const));
 		const wanted = [...new Set([...ids.values()].filter((v): v is string => !!v))];
-		const existing = new Map<string, string>();
+		const existing = new Map<string, { id: string; stillThere: boolean }>();
 		if (wanted.length) {
 			const rows = await mdb().transaction((tx) =>
 				rowsOf(
 					tx,
-					sql`SELECT id, dedupe_key FROM inbox_messages
+					sql`SELECT id, dedupe_key, imap_path, imap_uid FROM inbox_messages
 						WHERE mailbox_key = ${key} AND dedupe_key IN (${inList(wanted)})`
 				)
 			);
-			for (const r of rows) existing.set(String(r.dedupe_key), String(r.id));
+			for (const r of rows) {
+				// liegt die bekannte Mail noch an ihrem Ort, ist diese hier nur eine Kopie (z. B. in „Gesendet“)
+				const stillThere =
+					r.imap_path != null &&
+					Number(r.imap_uid ?? 0) > 0 &&
+					!!run.server.get(String(r.imap_path))?.set.has(Number(r.imap_uid));
+				existing.set(String(r.dedupe_key), { id: String(r.id), stillThere });
+			}
 		}
 		const download = envelopes.filter((e) => {
 			const mid = ids.get(e.uid);
@@ -419,13 +452,18 @@ async function importChunk(
 				if (!e) continue; // inzwischen verschwunden
 				const mid = ids.get(uid);
 				const known = mid ? existing.get(mid) : undefined;
+				if (known?.stillThere) {
+					run.counts.skipped++;
+					continue;
+				}
 				if (known) {
-					await relocate(known, locationOf(run, path, uid, [], false));
+					await relocate(known.id, locationOf(run, path, uid, [], false));
 					run.counts.moved++;
 					continue;
 				}
 				const msg = sources.get(uid);
-				if (!msg || !env) continue;
+				// Inhalt fehlt (Server-Aussetzer): als Fehler werten, damit der nächste Durchgang es erneut versucht
+				if (!msg || !env) throw new Error('Inhalt nicht geliefert');
 				const loc = {
 					...locationOf(run, path, uid, e.seen ? readers : [], opts.notify),
 					seen: e.seen,
@@ -501,7 +539,7 @@ async function settleVanished(run: RunContext): Promise<void> {
 	await mdb().transaction(async (tx) => {
 		for (const v of run.vanished) {
 			await tx.execute(
-				sql`UPDATE inbox_messages SET imap_path = NULL, imap_uid = NULL,
+				sql`UPDATE inbox_messages SET imap_uid = ${VANISHED_UID},
 						deleted_at = COALESCE(deleted_at, now())
 					WHERE id = ${v.id} AND imap_path = ${v.path} AND imap_uid = ${v.uid}`
 			);
@@ -541,7 +579,8 @@ async function syncMailbox(
 				deadline,
 				counts,
 				error: null,
-				vanished: []
+				vanished: [],
+				server: new Map()
 			};
 			const selectable = new Set(list.filter((f) => !f.noselect).map((f) => f.path));
 			const paths = [
@@ -551,6 +590,11 @@ async function syncMailbox(
 				...(roles.archive ? [roles.archive] : []),
 				...(roles.trash ? [roles.trash] : [])
 			].filter((p) => selectable.has(p));
+			// UIDs aller Ordner vorab (eine SEARCH je Ordner): so ist klar, ob eine bekannte Mail noch an ihrem Ort liegt
+			for (const path of paths) {
+				const r = await account.uids(path);
+				run.server.set(path, { ...r, set: new Set(r.uids) });
+			}
 			let complete = true;
 			for (const path of paths) {
 				// der Posteingang kommt immer dran, weitere Ordner nur im Zeitbudget
@@ -650,6 +694,42 @@ async function onServer<T>(box: ImapMailbox, fn: (account: ImapAccount) => Promi
 	});
 }
 
+/** Sonderordner des Servers (Posteingang, Gesendet, Papierkorb …): nie umbenennen, verschieben oder löschen */
+function isSystemFolder(f: ImapFolderInfo | undefined): boolean {
+	return !!f && (f.path.toUpperCase() === INBOX || !!f.specialUse);
+}
+const systemFolderError = (what: string) =>
+	errors.validation([
+		{
+			path: ['id'],
+			message: `Ordner des Mailservers wie „Gesendet“ oder „Papierkorb“ lassen sich hier nicht ${what}`
+		}
+	]);
+
+/** Postfach-Schlüssel der Mails (nur solche mit Server-Ort) */
+async function keysOf(ids: string[]): Promise<string[]> {
+	const rows = await mdb().transaction((tx) =>
+		rowsOf(
+			tx,
+			sql`SELECT DISTINCT mailbox_key FROM inbox_messages
+				WHERE id IN (${inList(ids)}) AND imap_path IS NOT NULL AND (imap_uid IS NULL OR imap_uid > 0)`
+		)
+	);
+	return rows.map((r) => String(r.mailbox_key));
+}
+
+/** Server-Ort der Mails eines Postfachs – erst unter der Sperre lesen, ein laufender Abgleich kann ihn ändern */
+function locatedRows(key: string, ids: string[]) {
+	return mdb().transaction((tx) =>
+		rowsOf(
+			tx,
+			sql`SELECT id, folder_id, imap_path, imap_uid, imap_seen, imap_flagged FROM inbox_messages
+				WHERE id IN (${inList(ids)}) AND mailbox_key = ${key}
+					AND imap_path IS NOT NULL AND (imap_uid IS NULL OR imap_uid > 0)`
+		)
+	);
+}
+
 export type ServerTarget =
 	| { folderId: string | null }
 	| { trash: true }
@@ -665,20 +745,18 @@ export type ServerTarget =
  */
 export async function serverMoveMails(ids: string[], target: ServerTarget): Promise<void> {
 	if (!ids.length) return;
-	const rows = await mdb().transaction((tx) =>
-		rowsOf(
-			tx,
-			sql`SELECT id, mailbox_key, folder_id, imap_path, imap_uid FROM inbox_messages
-				WHERE id IN (${inList(ids)}) AND imap_path IS NOT NULL AND imap_uid IS NOT NULL`
-		)
-	);
-	const byKey = new Map<string, typeof rows>();
-	for (const r of rows)
-		byKey.set(String(r.mailbox_key), [...(byKey.get(String(r.mailbox_key)) ?? []), r]);
-	for (const [key, list] of byKey) {
+	for (const key of await keysOf(ids)) {
 		const box = await serverBox(key);
 		if (!box) continue;
 		await onServer(box, async (account) => {
+			const list = await locatedRows(key, ids);
+			if (!list.length) return;
+			if (list.some((r) => r.imap_uid == null)) {
+				// nach einem Verschieben ohne UIDPLUS kennt erst der nächste Abgleich die neue UID
+				throw errors.conflict(
+					'Der Mailserver gleicht diese Nachricht gerade ab – bitte in einer Minute erneut versuchen'
+				);
+			}
 			const folders = await mdb().transaction((tx) => appFolders(tx, key));
 			const delimiter = (await account.listFolders())[0]?.delimiter ?? '/';
 			const pathOfFolder = async (folderId: string | null) => {
@@ -690,23 +768,15 @@ export async function serverMoveMails(ids: string[], target: ServerTarget): Prom
 			const groups = new Map<string, { src: string; dst: string; uids: number[]; ids: string[] }>();
 			for (const r of list) {
 				const src = String(r.imap_path);
+				const own = r.folder_id == null ? null : String(r.folder_id);
 				let dst: string | null = null;
 				if ('folderId' in target) dst = await pathOfFolder(target.folderId);
 				else if ('trash' in target) dst = box.trash;
 				else if ('junk' in target) dst = box.junk;
-				else if ('restore' in target) {
-					dst =
-						src === box.trash
-							? await pathOfFolder(r.folder_id == null ? null : String(r.folder_id))
-							: null;
-				} else if ('unjunk' in target) dst = src === box.junk ? INBOX : null;
+				else if ('restore' in target) dst = src === box.trash ? await pathOfFolder(own) : null;
+				else if ('unjunk' in target) dst = src === box.junk ? INBOX : null;
 				else if ('archive' in target) dst = box.archive;
-				else if ('unarchive' in target) {
-					dst =
-						src === box.archive
-							? await pathOfFolder(r.folder_id == null ? null : String(r.folder_id))
-							: null;
-				}
+				else if ('unarchive' in target) dst = src === box.archive ? await pathOfFolder(own) : null;
 				if (!dst || dst === src) continue;
 				const g = groups.get(`${src}\n${dst}`) ?? { src, dst, uids: [], ids: [] };
 				g.uids.push(Number(r.imap_uid));
@@ -734,6 +804,11 @@ export async function serverCreateFolder(key: string, folderId: string): Promise
 	const box = await serverBox(key);
 	if (!box) return;
 	await onServer(box, async (account) => {
+		// ein Abgleich während des Wartens auf die Sperre kann ihn schon angelegt haben
+		const current = (await mdb().transaction((tx) => appFolders(tx, key))).find(
+			(f) => f.id === folderId
+		);
+		if (!current || current.path) return;
 		const delimiter = (await account.listFolders())[0]?.delimiter ?? '/';
 		await createOnServer(account, key, folderId, delimiter);
 	});
@@ -741,20 +816,24 @@ export async function serverCreateFolder(key: string, folderId: string): Promise
 
 /**
  * Umbenannten/verschobenen App-Ordner auf dem Server nachziehen; Pfade von Unterordnern, Mails und Abgleich-Stand
- * werden mit umgeschrieben (UIDs bleiben beim Umbenennen erhalten).
+ * werden mit umgeschrieben (UIDs bleiben beim Umbenennen erhalten). Sonderordner des Servers → 422.
  */
 export async function serverRenameFolder(key: string, folderId: string): Promise<void> {
 	const box = await serverBox(key);
 	if (!box) return;
-	const folders = await mdb().transaction((tx) => appFolders(tx, key));
-	const old = folders.find((f) => f.id === folderId)?.path;
-	if (!old) return; // noch nicht auf dem Server – der nächste Abgleich legt ihn an
 	await onServer(box, async (account) => {
-		const delimiter = (await account.listFolders())[0]?.delimiter ?? '/';
+		const folders = await mdb().transaction((tx) => appFolders(tx, key));
+		const old = folders.find((f) => f.id === folderId)?.path;
+		if (!old) return; // noch nicht auf dem Server – der nächste Abgleich legt ihn an
+		const list = await account.listFolders();
+		if (isSystemFolder(list.find((f) => f.path === old)))
+			throw systemFolderError('umbenennen oder verschieben');
+		const delimiter = list[0]?.delimiter ?? '/';
 		const wanted = await wantedPath(key, folderId, delimiter);
 		if (wanted === old) return;
 		const path = await account.renameFolder(old, wanted);
-		const swap = (col: string) => sql`${path} || substr(${sql.raw(col)}, ${old.length + 1})`;
+		// Zeichen zählen in SQL (Emoji sind in JS zwei Einheiten, in Postgres ein Zeichen)
+		const swap = (col: string) => sql`${path} || substr(${sql.raw(col)}, char_length(${old}) + 1)`;
 		const under = (col: string) =>
 			sql`(${sql.raw(col)} = ${old} OR ${sql.raw(col)} LIKE ${`${old.replace(/[\\%_]/g, '\\$&')}${delimiter}%`})`;
 		await mdb().transaction(async (tx) => {
@@ -770,28 +849,52 @@ export async function serverRenameFolder(key: string, folderId: string): Promise
 				sql`UPDATE imap_folder_state SET path = ${swap('path')}
 					WHERE mailbox_key = ${key} AND ${under('path')}`
 			);
+			await tx.execute(
+				sql`UPDATE imap_skip_uids SET path = ${swap('path')}
+					WHERE mailbox_key = ${key} AND ${under('path')}`
+			);
 		});
 	});
 }
 
 /**
  * Ordner (samt Unterordnern) auf dem Server löschen: vorher alle Mails darin in den Posteingang verschieben –
- * wie in der App geht nichts verloren.
+ * wie in der App geht nichts verloren. Erfasst auch Server-Unterordner ohne eigenen App-Ordner (zu tief).
+ * Sonderordner des Servers → 422.
  */
 export async function serverDeleteFolders(key: string, folderIds: string[]): Promise<void> {
 	const box = await serverBox(key);
 	if (!box) return;
-	const folders = await mdb().transaction((tx) => appFolders(tx, key));
-	const doomed = sortByDepth(folders.filter((f) => folderIds.includes(f.id) && f.path)).reverse();
-	if (!doomed.length) return;
 	await onServer(box, async (account) => {
+		const folders = await mdb().transaction((tx) => appFolders(tx, key));
+		const roots = folders.filter((f) => folderIds.includes(f.id) && f.path).map((f) => f.path!);
+		if (!roots.length) return;
+		const list = await account.listFolders();
+		const delimiter = list[0]?.delimiter ?? '/';
+		const doomed = list
+			.filter((f) => roots.some((r) => f.path === r || f.path.startsWith(`${r}${delimiter}`)))
+			.sort((a, b) => b.path.split(delimiter).length - a.path.split(delimiter).length);
+		if (doomed.some(isSystemFolder)) throw systemFolderError('löschen');
 		for (const f of doomed) {
-			const path = f.path!;
-			const { uids } = await account.uids(path);
+			const path = f.path;
+			const { uids } = f.noselect ? { uids: [] } : await account.uids(path);
 			const uidMap = uids.length
 				? await account.move(path, uids, INBOX)
 				: new Map<number, number>();
 			await mdb().transaction(async (tx) => {
+				const skipped = await rowsOf(
+					tx,
+					sql`SELECT uid FROM imap_skip_uids WHERE mailbox_key = ${key} AND path = ${path}`
+				);
+				for (const r of skipped) {
+					const moved = uidMap.get(Number(r.uid));
+					if (moved) {
+						await tx.execute(
+							sql`INSERT INTO imap_skip_uids (mailbox_key, path, uid) VALUES (${key}, ${INBOX}, ${moved})
+								ON CONFLICT DO NOTHING`
+						);
+					}
+				}
 				const rows = await rowsOf(
 					tx,
 					sql`SELECT id, imap_uid FROM inbox_messages WHERE mailbox_key = ${key} AND imap_path = ${path}`
@@ -806,6 +909,9 @@ export async function serverDeleteFolders(key: string, folderIds: string[]): Pro
 				await tx.execute(
 					sql`DELETE FROM imap_folder_state WHERE mailbox_key = ${key} AND path = ${path}`
 				);
+				await tx.execute(
+					sql`DELETE FROM imap_skip_uids WHERE mailbox_key = ${key} AND path = ${path}`
+				);
 			});
 			await account.deleteFolder(path);
 		}
@@ -813,9 +919,9 @@ export async function serverDeleteFolders(key: string, folderIds: string[]): Pro
 }
 
 /**
- * Gelesen bzw. Stern aus der App auf den Server übertragen (`\Seen`, `\Flagged`), damit das Mailprogramm
+ * Gelesen bzw. Stern aus der App auf den Server übertragen (`\\Seen`, `\\Flagged`), damit das Mailprogramm
  * dasselbe zeigt. Nur Mails, deren gemerktes Flag abweicht; Fehler werden nur protokolliert – in der App bleibt
- * die Änderung, der nächste Versuch kommt bei der nächsten Änderung.
+ * die Änderung. Aufrufer warten nicht darauf (die Sperre kann während eines Abgleichs dauern).
  */
 export async function serverSetFlags(
 	ids: string[],
@@ -824,28 +930,22 @@ export async function serverSetFlags(
 ): Promise<void> {
 	if (!ids.length) return;
 	try {
-		const rows = await mdb().transaction((tx) =>
-			rowsOf(
-				tx,
-				sql`SELECT id, mailbox_key, imap_path, imap_uid, imap_seen, imap_flagged FROM inbox_messages
-					WHERE id IN (${inList(ids)}) AND imap_path IS NOT NULL AND imap_uid IS NOT NULL`
-			)
-		);
-		const stored = (r: Record<string, unknown>) => {
-			const v = flag === 'seen' ? r.imap_seen : r.imap_flagged;
-			return v === true || v === 't';
-		};
-		const todo = rows.filter((r) => stored(r) !== on);
-		const byKey = new Map<string, typeof todo>();
-		for (const r of todo)
-			byKey.set(String(r.mailbox_key), [...(byKey.get(String(r.mailbox_key)) ?? []), r]);
-		for (const [key, list] of byKey) {
+		for (const key of await keysOf(ids)) {
 			const box = await serverBox(key);
 			if (!box) continue;
-			const byPath = new Map<string, typeof list>();
-			for (const r of list)
-				byPath.set(String(r.imap_path), [...(byPath.get(String(r.imap_path)) ?? []), r]);
 			await onServer(box, async (account) => {
+				const stored = (r: Record<string, unknown>) => {
+					const v = flag === 'seen' ? r.imap_seen : r.imap_flagged;
+					return v === true || v === 't';
+				};
+				const list = (await locatedRows(key, ids)).filter(
+					(r) => r.imap_uid != null && stored(r) !== on
+				);
+				if (!list.length) return;
+				const byPath = new Map<string, typeof list>();
+				for (const r of list) {
+					byPath.set(String(r.imap_path), [...(byPath.get(String(r.imap_path)) ?? []), r]);
+				}
 				for (const [path, items] of byPath) {
 					await account.setFlag(
 						path,
@@ -854,15 +954,15 @@ export async function serverSetFlags(
 						on
 					);
 				}
+				const done = list.map((r) => String(r.id));
+				await mdb().transaction((tx) =>
+					tx.execute(
+						flag === 'seen'
+							? sql`UPDATE inbox_messages SET imap_seen = ${on} WHERE id IN (${inList(done)})`
+							: sql`UPDATE inbox_messages SET imap_flagged = ${on} WHERE id IN (${inList(done)})`
+					)
+				);
 			});
-			const done = list.map((r) => String(r.id));
-			await mdb().transaction((tx) =>
-				tx.execute(
-					flag === 'seen'
-						? sql`UPDATE inbox_messages SET imap_seen = ${on} WHERE id IN (${inList(done)})`
-						: sql`UPDATE inbox_messages SET imap_flagged = ${on} WHERE id IN (${inList(done)})`
-				)
-			);
 		}
 	} catch (e) {
 		console.error('[messages] Flag auf dem Mailserver setzen:', shortServerError(e));

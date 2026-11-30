@@ -555,7 +555,8 @@ export async function setRead(
 	read: boolean
 ): Promise<{ read: boolean }> {
 	await loadInboxRow(ctx, id);
-	await serverSetFlags([id], 'seen', read);
+	// auf dem Server im Hintergrund (die Sperre kann während eines Abgleichs dauern)
+	void serverSetFlags([id], 'seen', read);
 	const userId = ctx.userId ?? '';
 	await mdb().transaction((tx) =>
 		tx.execute(

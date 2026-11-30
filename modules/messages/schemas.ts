@@ -840,7 +840,9 @@ const serverFields = {
 export const imapServerInput = z
 	.object({
 		...serverFields,
-		user: z.string().trim().min(1, 'Bitte den Benutzer eingeben').max(254)
+		user: z.string().trim().min(1, 'Bitte den Benutzer eingeben').max(254),
+		/** veraltet (v1.8): alle Ordner werden abgeglichen – wird ignoriert */
+		folder: z.string().max(100).optional()
 	})
 	.strict();
 export type ImapServerInput = z.infer<typeof imapServerInput>;

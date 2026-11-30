@@ -21,7 +21,7 @@ import {
 	setSmtpVerifierForTests
 } from '$modules/messages/imap.client';
 import { setSyncLimitsForTests } from '$modules/messages/imap-sync.service';
-import { setContinueDelayForTests } from '$modules/messages/inbound.service';
+import { cleanupInbox, setContinueDelayForTests } from '$modules/messages/inbound.service';
 import messagesModule from '$modules/messages/module';
 import type {
 	ExtraMailbox,
@@ -74,7 +74,11 @@ interface FakeFolder {
 interface FakeServer {
 	folders: Map<string, FakeFolder>;
 	fail?: boolean;
+	/** Server ohne UIDPLUS: Verschieben liefert keine neuen UIDs */
+	noUidplus?: boolean;
 	sourceCalls: number;
+	/** Betreff, dessen Inhalt der Server (einmalig) nicht liefert */
+	dropSource?: string;
 }
 const servers: Record<string, FakeServer> = {};
 let counter = 0;
@@ -115,6 +119,18 @@ function serverMail(s: FakeServer, subject: string): FakeMail {
 			if (m.source.toString().includes(`Subject: ${subject}\r`)) return m;
 	}
 	throw new Error(`${subject} fehlt`);
+}
+
+/** Bedingung abwarten (App → Server läuft für Gelesen/Stern im Hintergrund) */
+async function until(check: () => boolean): Promise<void> {
+	for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+}
+
+/** Kopie einer Mail (gleiche Message-ID) in einen anderen Ordner legen */
+function copyMail(s: FakeServer, subject: string, to: string) {
+	const m = serverMail(s, subject);
+	const dst = s.folders.get(to)!;
+	dst.mails.set(dst.next++, { ...m });
 }
 
 /** Wo liegt die Mail auf dem Server? */
@@ -201,6 +217,8 @@ function fakeAccount(s: FakeServer): ImapAccount {
 			for (const { uid } of items) {
 				s.sourceCalls++;
 				const m = folder(path).mails.get(uid);
+				if (m && s.dropSource && m.source.toString().includes(`Subject: ${s.dropSource}\r`))
+					continue;
 				if (m) out.set(uid, { uid, size: m.source.length, source: m.source, truncated: false });
 			}
 			return out;
@@ -216,7 +234,7 @@ function fakeAccount(s: FakeServer): ImapAccount {
 				map.set(u, dst.next);
 				dst.mails.set(dst.next++, m);
 			}
-			return map;
+			return s.noUidplus ? new Map() : map;
 		},
 		async createFolder(path) {
 			s.folders.set(path, { uidValidity: 1, next: 1, mails: new Map(), specialUse: null });
@@ -581,6 +599,7 @@ describe('Gelesen und Markierung in beide Richtungen', () => {
 			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'read' } }),
 			201
 		);
+		await until(() => m.seen);
 		expect(m.seen).toBe(true); // App → Server
 		await poll();
 		expect((await item()).read).toBe(true);
@@ -588,21 +607,222 @@ describe('Gelesen und Markierung in beide Richtungen', () => {
 			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'unread' } }),
 			201
 		);
+		await until(() => !m.seen);
 		expect(m.seen).toBe(false);
 		await data(
 			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'star' } }),
 			201
 		);
+		await until(() => !!m.flagged);
 		expect(m.flagged).toBe(true);
 		await data(
 			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'unstar' } }),
 			201
 		);
+		await until(() => !m.flagged);
 		expect(m.flagged).toBe(false);
 		// Öffnen markiert auch auf dem Server als gelesen (im Hintergrund)
 		await data(await M('rita', `/inbox/${id}`));
 		for (let i = 0; i < 50 && !m.seen; i++) await new Promise((r) => setTimeout(r, 20));
 		expect(m.seen).toBe(true);
+	});
+});
+
+describe('Robustheit des Abgleichs (Review)', () => {
+	beforeEach(() => resetAllForTests());
+
+	it('neue UIDs (UIDVALIDITY): in der App gelöschte Mail kommt nicht zurück', async () => {
+		mail(srv, 'INBOX', 'Bleibt gelöscht');
+		await poll();
+		const id = await idOf(lager.key, 'Bleibt gelöscht');
+		// wie nach dem Update von 1.8: in der App gelöscht, Server-Ort unbekannt, Mail liegt noch im Server-INBOX
+		await moduleDb('messages').transaction((tx) =>
+			tx.execute(
+				sql`UPDATE inbox_messages SET deleted_at = now(), imap_path = NULL, imap_uid = NULL WHERE id = ${id}`
+			)
+		);
+		srv.folders.get('INBOX')!.uidValidity = 99;
+		await poll();
+		expect(subjects(await list(lager.key))).not.toContain('Bleibt gelöscht');
+		expect(subjects(await list(lager.key, 'inbox', 'trash'))).toContain('Bleibt gelöscht');
+	});
+
+	it('Kopie derselben Mail in einem anderen Ordner verschiebt die Mail in der App nicht', async () => {
+		mail(srv, 'INBOX', 'Mit Kopie');
+		await poll();
+		copyMail(srv, 'Mit Kopie', 'Trash');
+		await poll();
+		expect(subjects(await list(lager.key))).toContain('Mit Kopie');
+		expect(subjects(await list(lager.key, 'inbox', 'trash'))).not.toContain('Mit Kopie');
+	});
+
+	it('aufgeräumte Mails (Papierkorb nach 30 Tagen) kommen nicht wieder', async () => {
+		mail(srv, 'INBOX', 'Wird aufgeräumt');
+		await poll();
+		const id = await idOf(lager.key, 'Wird aufgeräumt');
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'delete' } }),
+			201
+		);
+		expect(whereIs(srv, 'Wird aufgeräumt')).toBe('Trash');
+		await moduleDb('messages').transaction((tx) =>
+			tx.execute(
+				sql`UPDATE inbox_messages SET deleted_at = now() - interval '40 days' WHERE id = ${id}`
+			)
+		);
+		await cleanupInbox();
+		await poll();
+		expect(subjects(await list(lager.key, 'inbox', 'trash'))).not.toContain('Wird aufgeräumt');
+		expect(whereIs(srv, 'Wird aufgeräumt')).toBe('Trash'); // auf dem Server bleibt sie
+	});
+
+	it('fehlender Inhalt (Server-Aussetzer) wird beim nächsten Durchgang nachgeholt', async () => {
+		mail(srv, 'INBOX', 'Kam erst später');
+		srv.dropSource = 'Kam erst später';
+		await poll();
+		expect(subjects(await list(lager.key))).not.toContain('Kam erst später');
+		srv.dropSource = undefined;
+		await poll();
+		expect(subjects(await list(lager.key))).toContain('Kam erst später');
+	});
+
+	it('auf dem Server verschwunden (Papierkorb der App) und wieder aufgetaucht → wieder im Posteingang', async () => {
+		mail(srv, 'INBOX', 'Kommt zurück');
+		await poll();
+		serverMove(srv, 'Kommt zurück', 'Drafts'); // nicht abgeglichener Ordner (wie „Alle Nachrichten“ bei Gmail)
+		await poll();
+		expect(subjects(await list(lager.key, 'inbox', 'trash'))).toContain('Kommt zurück');
+		serverMove(srv, 'Kommt zurück', 'INBOX');
+		await poll();
+		expect(subjects(await list(lager.key))).toContain('Kommt zurück');
+		expect(subjects(await list(lager.key, 'inbox', 'trash'))).not.toContain('Kommt zurück');
+	});
+
+	it('Ordner löschen holt in der App aufgeräumte Mails nicht als neu zurück', async () => {
+		const f = await data<{ id: string }>(
+			await M('rita', '/folders', {
+				method: 'POST',
+				json: { mailbox: lager.key, parentId: null, name: 'Altlasten' }
+			}),
+			201
+		);
+		mail(srv, 'Altlasten', 'Längst aufgeräumt');
+		await poll();
+		const id = await idOf(lager.key, 'Längst aufgeräumt', f.id);
+		await moduleDb('messages').transaction((tx) =>
+			tx.execute(
+				sql`UPDATE inbox_messages SET received_at = now() - interval '800 days' WHERE id = ${id}`
+			)
+		);
+		await cleanupInbox();
+		await data(await M('rita', `/folders/${f.id}`, { method: 'DELETE' }));
+		expect(whereIs(srv, 'Längst aufgeräumt')).toBe('INBOX');
+		await poll();
+		expect(subjects(await list(lager.key))).not.toContain('Längst aufgeräumt');
+	});
+
+	it('gleichnamiger Ordner neu auf dem Server: alte Aufräum-Liste blockiert keine neuen Mails', async () => {
+		srv.folders.set('Wieder', { uidValidity: 1, next: 1, mails: new Map(), specialUse: null });
+		mail(srv, 'Wieder', 'Alt im Ordner');
+		await poll();
+		const id = await idOf(lager.key, 'Alt im Ordner', (await folderId(lager.key, 'Wieder'))!);
+		await moduleDb('messages').transaction((tx) =>
+			tx.execute(
+				sql`UPDATE inbox_messages SET received_at = now() - interval '800 days' WHERE id = ${id}`
+			)
+		);
+		await cleanupInbox();
+		srv.folders.delete('Wieder'); // im Mailprogramm gelöscht …
+		await poll();
+		srv.folders.set('Wieder', { uidValidity: 1, next: 1, mails: new Map(), specialUse: null }); // … und neu angelegt
+		mail(srv, 'Wieder', 'Neu im Ordner'); // bekommt wieder UID 1
+		await poll();
+		expect(subjects(await list(lager.key, (await folderId(lager.key, 'Wieder'))!))).toEqual([
+			'Neu im Ordner'
+		]);
+	});
+
+	it('Server ohne UIDPLUS: zweites Verschieben vor dem Abgleich → 409 statt stiller Abweichung', async () => {
+		mail(srv, 'INBOX', 'Ohne UIDPLUS');
+		await poll();
+		const id = await idOf(lager.key, 'Ohne UIDPLUS');
+		const lagerId = (await folderId(lager.key, 'Lager'))!;
+		srv.noUidplus = true;
+		try {
+			await data(
+				await M('rita', '/inbox/move', { method: 'POST', json: { ids: [id], folderId: lagerId } }),
+				201
+			);
+			expect(whereIs(srv, 'Ohne UIDPLUS')).toBe('Lager');
+			const again = await M('rita', '/inbox/move', {
+				method: 'POST',
+				json: { ids: [id], folderId: null }
+			});
+			expect(again.status).toBe(409);
+			await poll(); // findet die neue UID über die Message-ID
+			await data(
+				await M('rita', '/inbox/move', { method: 'POST', json: { ids: [id], folderId: null } }),
+				201
+			);
+			expect(whereIs(srv, 'Ohne UIDPLUS')).toBe('INBOX');
+		} finally {
+			srv.noUidplus = false;
+		}
+	});
+
+	it('Sonderordner des Servers („Gesendet (Server)“) lassen sich nicht löschen oder umbenennen', async () => {
+		const sent = (await folderId(lager.key, 'Gesendet (Server)'))!;
+		expect((await M('rita', `/folders/${sent}`, { method: 'DELETE' })).status).toBe(422);
+		expect(
+			(await M('rita', `/folders/${sent}`, { method: 'PATCH', json: { name: 'Weg' } })).status
+		).toBe(422);
+		expect(srv.folders.has('Sent')).toBe(true);
+		expect(await folderId(lager.key, 'Gesendet (Server)')).toBe(sent);
+	});
+
+	it('Umbenennen mit Emoji schreibt die Pfade richtig um', async () => {
+		const top = await data<{ id: string }>(
+			await M('rita', '/folders', {
+				method: 'POST',
+				json: { mailbox: lager.key, parentId: null, name: '📁 Projekte' }
+			}),
+			201
+		);
+		const sub = await data<{ id: string }>(
+			await M('rita', '/folders', {
+				method: 'POST',
+				json: { mailbox: lager.key, parentId: top.id, name: 'Sub' }
+			}),
+			201
+		);
+		mail(srv, 'INBOX', 'Projektmail');
+		await poll();
+		const id = await idOf(lager.key, 'Projektmail');
+		await data(
+			await M('rita', '/inbox/move', { method: 'POST', json: { ids: [id], folderId: sub.id } }),
+			201
+		);
+		await data(
+			await M('rita', `/folders/${top.id}`, { method: 'PATCH', json: { name: '🗂 Projekte' } })
+		);
+		expect(srv.folders.has('🗂 Projekte/Sub')).toBe(true);
+		expect(whereIs(srv, 'Projektmail')).toBe('🗂 Projekte/Sub');
+		await poll();
+		expect(subjects(await list(lager.key, sub.id))).toEqual(['Projektmail']);
+	});
+
+	it('Löschen nimmt auch zu tiefe Server-Unterordner mit, deren Mails landen im Posteingang', async () => {
+		for (const f of ['Tief', 'Tief/a', 'Tief/a/b', 'Tief/a/b/c']) {
+			srv.folders.set(f, { uidValidity: 1, next: 1, mails: new Map(), specialUse: null });
+		}
+		mail(srv, 'Tief/a/b/c', 'Ganz unten');
+		await poll();
+		const tief = (await folderId(lager.key, 'Tief'))!;
+		await data(await M('rita', `/folders/${tief}`, { method: 'DELETE' }));
+		expect([...srv.folders.keys()].some((p) => p.startsWith('Tief'))).toBe(false);
+		expect(whereIs(srv, 'Ganz unten')).toBe('INBOX');
+		await poll();
+		expect(subjects(await list(lager.key))).toContain('Ganz unten');
 	});
 });
 

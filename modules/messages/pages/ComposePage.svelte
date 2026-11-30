@@ -231,10 +231,26 @@
 	}
 	const hasContent = () =>
 		!!(subject.trim() || !bodyEmpty || groupIds.length || members.length || addresses.length);
-	async function saveDraft(manual = false) {
+	/** Laufendes Speichern (Senden/Verwerfen warten darauf, sonst bliebe ein Entwurf übrig) */
+	let saving: Promise<void> | null = null;
+	/** Nach Senden/Verwerfen nicht mehr speichern */
+	let finished = false;
+	async function saveDraft(manual = false): Promise<void> {
+		if (saving) {
+			if (!manual) return saving;
+			// „Als Entwurf speichern“ während eines automatischen Speicherns: danach selbst speichern (mit Rückmeldung)
+			await saving.catch(() => undefined);
+		}
+		saving = doSaveDraft(manual).finally(() => {
+			saving = null;
+		});
+		return saving;
+	}
+	async function doSaveDraft(manual: boolean) {
 		const json = JSON.stringify(draftData());
-		if (draftBusy || (!manual && json === lastSaved) || !hasContent()) return;
+		if (finished || (!manual && json === lastSaved) || !hasContent()) return;
 		draftBusy = true;
+		let ok = false;
 		try {
 			const body = JSON.stringify({ subject: subject.trim(), data: draftData() });
 			const saved = draftId
@@ -243,12 +259,26 @@
 			draftId = saved.id;
 			draftSavedAt = saved.updatedAt;
 			lastSaved = json;
+			ok = true;
 			if (manual) toast.success('Als Entwurf gespeichert');
 		} catch (e) {
 			if (manual) toast.error(errorText(e, 'Der Entwurf konnte nicht gespeichert werden.'));
 		} finally {
 			draftBusy = false;
 		}
+		// während des Speicherns weitergeschrieben: gleich noch einmal (nicht nach einem Fehler – keine Schleife)
+		if (ok && !finished && JSON.stringify(draftData()) !== lastSaved) {
+			setTimeout(() => void saveDraft(), 3000);
+		}
+	}
+	/** Entwurf endgültig entfernen (nach einem laufenden Speichern) */
+	async function dropDraft() {
+		finished = true;
+		await saving?.catch(() => undefined);
+		if (draftId) {
+			await apiFetch(`${BASE}/drafts/${draftId}`, { method: 'DELETE' }).catch(() => undefined);
+		}
+		lastSaved = JSON.stringify(draftData());
 	}
 	// Automatisch 3 s nach der letzten Änderung (liest den Zustand nur über `draftData`)
 	$effect(() => {
@@ -260,10 +290,7 @@
 	});
 	/** Verwerfen: Entwurf löschen und schließen */
 	async function discard() {
-		if (draftId) {
-			await apiFetch(`${BASE}/drafts/${draftId}`, { method: 'DELETE' }).catch(() => undefined);
-		}
-		lastSaved = JSON.stringify(draftData());
+		await dropDraft();
 		if (onclose) onclose();
 		else location.assign(BASE);
 	}
@@ -647,10 +674,7 @@
 				body: form
 			});
 			toast.success('Nachricht wird gesendet');
-			if (draftId) {
-				await apiFetch(`${BASE}/drafts/${draftId}`, { method: 'DELETE' }).catch(() => undefined);
-			}
-			lastSaved = JSON.stringify(draftData());
+			await dropDraft();
 			if (onsent) onsent(created.id);
 			else location.assign(`${BASE}/${created.id}`);
 		} catch (e) {

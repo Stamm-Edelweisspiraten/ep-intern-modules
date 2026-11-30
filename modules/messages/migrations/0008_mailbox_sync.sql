@@ -65,3 +65,11 @@ CREATE TABLE IF NOT EXISTS message_drafts (
 	updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS message_drafts_user_idx ON message_drafts (user_id, updated_at DESC);
+
+-- In der App aufgeräumte Mails, die noch auf dem Server liegen (Aufbewahrung, Papierkorb): nicht erneut importieren
+CREATE TABLE IF NOT EXISTS imap_skip_uids (
+	mailbox_key text NOT NULL,
+	path text NOT NULL,
+	uid bigint NOT NULL,
+	PRIMARY KEY (mailbox_key, path, uid)
+);
