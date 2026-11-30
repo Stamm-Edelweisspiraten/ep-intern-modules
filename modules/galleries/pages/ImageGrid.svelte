@@ -48,7 +48,7 @@
 
 {#if images.length > 0}
 	<ul
-		class="grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+		class="grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))]"
 		aria-label="Bilder und Videos"
 	>
 		{#each images as img, i (img.id)}

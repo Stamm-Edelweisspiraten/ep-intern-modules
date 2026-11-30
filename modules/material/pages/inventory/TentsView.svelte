@@ -94,7 +94,10 @@
 		{/if}
 	</EmptyState>
 {:else}
-	<ul class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Zelte">
+	<ul
+		class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(22rem,1fr))]"
+		aria-label="Zelte"
+	>
 		{#each tents as t (t.id)}
 			<li>
 				<Card.Root class={['h-full gap-3', t.archived ? 'opacity-70' : ''].join(' ')}>

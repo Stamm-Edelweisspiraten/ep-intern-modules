@@ -167,7 +167,10 @@
 		</div>
 
 		{#if loading}
-			<div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-busy="true">
+			<div
+				class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(16rem,1fr))]"
+				aria-busy="true"
+			>
 				{#each [0, 1, 2] as i (i)}
 					<div class="space-y-3 rounded-xl border p-0">
 						<Skeleton class="aspect-[4/3] w-full rounded-b-none" />
@@ -195,7 +198,9 @@
 				description="Kein Artikel passt zur Suche. Versuche einen anderen Begriff."
 			/>
 		{:else}
-			<ul class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+			<ul
+				class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(16rem,1fr))]"
+			>
 				{#each visible as a (a.id)}
 					<li><ArticleCard article={a} onselect={select} /></li>
 				{/each}

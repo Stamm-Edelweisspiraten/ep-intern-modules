@@ -201,7 +201,7 @@
 	{:else}
 		<ul
 			aria-label="Gruppen"
-			class="grid grid-cols-1 gap-4 transition-opacity sm:grid-cols-2 xl:grid-cols-3"
+			class="grid grid-cols-1 gap-4 transition-opacity sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(22rem,1fr))]"
 			class:opacity-60={loading}
 		>
 			{#each groups as g (g.id)}

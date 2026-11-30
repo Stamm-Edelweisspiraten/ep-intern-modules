@@ -251,7 +251,9 @@
 		<Skeleton class="h-5 w-32" />
 		<Skeleton class="h-8 w-64" />
 		<Skeleton class="h-5 w-96 max-w-full" />
-		<div class="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6">
+		<div
+			class="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6 2xl:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))]"
+		>
 			{#each Array.from({ length: 6 }, (_, i) => i) as i (i)}
 				<Skeleton class="aspect-square w-full" />
 			{/each}

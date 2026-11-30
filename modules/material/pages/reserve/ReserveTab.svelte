@@ -754,7 +754,10 @@
 					description="Wähle einen gültigen Zeitraum, um zu sehen, was frei ist."
 				/>
 			{:else if catalogLoading}
-				<div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-busy="true">
+				<div
+					class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(16rem,1fr))]"
+					aria-busy="true"
+				>
 					{#each [0, 1, 2] as i (i)}
 						<div class="space-y-3 rounded-xl border">
 							<Skeleton class="aspect-[4/3] w-full rounded-b-none" />
@@ -798,7 +801,10 @@
 					{/each}
 				</div>
 			{:else}
-				<ul class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Material">
+				<ul
+					class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(16rem,1fr))]"
+					aria-label="Material"
+				>
 					{#each visible as e (e.kind + e.id)}
 						<li><EntryCard entry={e} inCart={inCartOf(e)} onselect={select} /></li>
 					{/each}

@@ -154,7 +154,7 @@
 		</div>
 	{:else if loading && items.length === 0}
 		<div
-			class="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3 xl:grid-cols-4"
+			class="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-[repeat(auto-fill,minmax(17rem,1fr))]"
 			aria-busy="true"
 			aria-label="Galerien werden geladen"
 		>
@@ -192,7 +192,7 @@
 		<ul
 			class={[
 				// auto-rows-fr: alle Reihen (und damit alle Kacheln) gleich hoch
-				'grid auto-rows-fr grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3 xl:grid-cols-4',
+				'grid auto-rows-fr grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-[repeat(auto-fill,minmax(17rem,1fr))]',
 				loading && 'opacity-60 transition-opacity'
 			]}
 			aria-busy={loading}

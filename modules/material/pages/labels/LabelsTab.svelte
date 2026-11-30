@@ -187,7 +187,10 @@
 			{/if}
 		</EmptyState>
 	{:else}
-		<ul class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" aria-label="Etiketten">
+		<ul
+			class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-[repeat(auto-fill,minmax(17rem,1fr))]"
+			aria-label="Etiketten"
+		>
 			{#each templates as t (t.id)}
 				{@const fmt = formatOf(t.formatKey)}
 				<li>

@@ -113,7 +113,9 @@
 			description="Sobald eine Ausgabe von einer Person bezahlt wurde, erscheint sie hier."
 		/>
 	{:else}
-		<div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+		<div
+			class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(22rem,1fr))]"
+		>
 			{#each payees as p (p.id)}
 				<Card.Root>
 					<Card.Header>

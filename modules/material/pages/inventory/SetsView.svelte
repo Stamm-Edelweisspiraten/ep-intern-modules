@@ -78,7 +78,10 @@
 		{/if}
 	</EmptyState>
 {:else}
-	<ul class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Sets">
+	<ul
+		class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-[repeat(auto-fill,minmax(22rem,1fr))]"
+		aria-label="Sets"
+	>
 		{#each sets as s (s.id)}
 			<li>
 				<Card.Root class="h-full gap-3">
