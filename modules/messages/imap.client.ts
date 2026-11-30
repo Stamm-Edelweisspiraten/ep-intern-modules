@@ -39,6 +39,8 @@ export type ImapConnector = (config: ImapConfig) => Promise<ImapSession>;
 
 /** Bei zu großen Mails nur so viel lesen (Kopfzeilen und Anfang des Textes) */
 const HEAD_BYTES = 256 * 1024;
+/** Höchstens so viele Bytes je Abruf mehrerer Mails (Speicher) */
+const BATCH_BYTES = 40 * 1024 * 1024;
 
 async function connectImapFlow(config: ImapConfig): Promise<ImapSession> {
 	const client = new ImapFlow({
@@ -189,6 +191,7 @@ export interface ImapEnvelope {
 	size: number;
 	messageId: string | null;
 	seen: boolean;
+	flagged: boolean;
 }
 
 export interface ImapAccount {
@@ -196,8 +199,19 @@ export interface ImapAccount {
 	/** UIDVALIDITY und alle UIDs eines Ordners */
 	uids(path: string): Promise<{ uidValidity: number; uids: number[] }>;
 	envelopes(path: string, uids: number[]): Promise<ImapEnvelope[]>;
-	/** Rohtext (zu große nur angeschnitten), `null` = nicht mehr da */
-	source(path: string, uid: number, maxBytes: number): Promise<ImapMessage | null>;
+	/** Gelesen/markiert aller Mails eines Ordners (eine Anfrage) */
+	flags(path: string): Promise<Map<number, { seen: boolean; flagged: boolean }>>;
+	/** `\Seen` bzw. `\Flagged` setzen oder entfernen */
+	setFlag(path: string, uids: number[], flag: 'seen' | 'flagged', on: boolean): Promise<void>;
+	/**
+	 * Rohtexte mehrerer Mails in wenigen Server-Anfragen (Gruppen bis `BATCH_BYTES`); zu große nur
+	 * angeschnitten. Fehlende Mails fehlen in der Antwort.
+	 */
+	sources(
+		path: string,
+		items: { uid: number; size: number }[],
+		maxBytes: number
+	): Promise<Map<number, ImapMessage>>;
 	/** Verschieben; liefert alte → neue UID (leer, wenn der Server kein UIDPLUS kann) */
 	move(path: string, uids: number[], destination: string): Promise<Map<number, number>>;
 	/** Ordner anlegen; liefert den tatsächlichen Pfad (Namensraum, z. B. `INBOX.`) */
@@ -268,25 +282,75 @@ async function connectAccount(config: ImapAccountConfig): Promise<ImapAccount> {
 						uid: m.uid,
 						size: m.size ?? 0,
 						messageId: m.envelope?.messageId ?? null,
-						seen: m.flags?.has('\\Seen') ?? false
+						seen: m.flags?.has('\\Seen') ?? false,
+						flagged: m.flags?.has('\\Flagged') ?? false
 					});
 				}
 				return out;
 			}),
-		source: (path, uid, maxBytes) =>
+		flags: (path) =>
 			inFolder(path, async () => {
-				const meta = await client.fetchOne(String(uid), { uid: true, size: true }, { uid: true });
-				if (!meta) return null;
-				const size = meta.size ?? 0;
-				const truncated = size > maxBytes;
-				const msg = await client.fetchOne(
-					String(uid),
-					{ uid: true, source: truncated ? { start: 0, maxLength: HEAD_BYTES } : true },
-					{ uid: true }
-				);
-				// fetchOne liefert `false`/`undefined`, wenn die Nachricht fehlt
-				const source = msg ? msg.source : undefined;
-				return source ? { uid, size, source, truncated } : null;
+				const out = new Map<number, { seen: boolean; flagged: boolean }>();
+				// `mailbox` ist `false`, solange kein Ordner offen ist
+				const box = client.mailbox;
+				const exists = box ? box.exists : 0;
+				if (!exists) return out;
+				for await (const m of client.fetch('1:*', { uid: true, flags: true }, { uid: true })) {
+					out.set(m.uid, {
+						seen: m.flags?.has('\\Seen') ?? false,
+						flagged: m.flags?.has('\\Flagged') ?? false
+					});
+				}
+				return out;
+			}),
+		setFlag: (path, uids, flag, on) =>
+			inFolder(path, async () => {
+				if (!uids.length) return;
+				const name = flag === 'seen' ? '\\Seen' : '\\Flagged';
+				if (on) await client.messageFlagsAdd(range(uids), [name], { uid: true });
+				else await client.messageFlagsRemove(range(uids), [name], { uid: true });
+			}),
+		sources: (path, items, maxBytes) =>
+			inFolder(path, async () => {
+				const out = new Map<number, ImapMessage>();
+				let group: number[] = [];
+				let bytes = 0;
+				const flush = async () => {
+					if (!group.length) return;
+					for await (const m of client.fetch(
+						range(group),
+						{ uid: true, source: true },
+						{ uid: true }
+					)) {
+						if (m.source) {
+							out.set(m.uid, {
+								uid: m.uid,
+								size: m.source.length,
+								source: m.source,
+								truncated: false
+							});
+						}
+					}
+					group = [];
+					bytes = 0;
+				};
+				for (const i of items.filter((x) => x.size <= maxBytes)) {
+					if (group.length && bytes + i.size > BATCH_BYTES) await flush();
+					group.push(i.uid);
+					bytes += i.size;
+				}
+				await flush();
+				// zu große Mails nur angeschnitten (Kopfzeilen und Anfang des Textes)
+				for (const i of items.filter((x) => x.size > maxBytes)) {
+					const msg = await client.fetchOne(
+						String(i.uid),
+						{ uid: true, source: { start: 0, maxLength: HEAD_BYTES } },
+						{ uid: true }
+					);
+					const source = msg ? msg.source : undefined;
+					if (source) out.set(i.uid, { uid: i.uid, size: i.size, source, truncated: true });
+				}
+				return out;
 			}),
 		move: (path, uids, destination) =>
 			inFolder(path, async () => {

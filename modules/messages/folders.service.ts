@@ -30,7 +30,8 @@ import {
 	serverCreateFolder,
 	serverDeleteFolders,
 	serverMoveMails,
-	serverRenameFolder
+	serverRenameFolder,
+	serverSetFlags
 } from './imap-sync.service';
 import { isSharedMailbox, UNASSIGNED } from './mailbox';
 import {
@@ -399,6 +400,12 @@ export async function bulkAction(
 	if (input.action === 'restore') await serverMoveMails(ids, { restore: true });
 	if (input.action === 'archive') await serverMoveMails(ids, { archive: true });
 	if (input.action === 'unarchive') await serverMoveMails(ids, { unarchive: true });
+	if (input.action === 'read' || input.action === 'unread') {
+		await serverSetFlags(ids, 'seen', input.action === 'read');
+	}
+	if (input.action === 'star' || input.action === 'unstar') {
+		await serverSetFlags(ids, 'flagged', input.action === 'star');
+	}
 	await mdb().transaction(async (tx) => {
 		switch (input.action) {
 			case 'read':

@@ -48,10 +48,15 @@ import { loadSpamEnvironment, type SpamEnvironment } from './spam.service';
 
 const mdb = () => moduleDb(MODULE_ID);
 const INBOX = 'INBOX';
-/** Höchstens so viele neue Mails je Ordner und Lauf */
-const PER_FOLDER_LIMIT = 200;
-/** Zeitbudget je Lauf über alle Postfächer (der Job läuft jede Minute) */
-const RUN_BUDGET_MS = 40_000;
+/**
+ * Stapelgröße (Mails je Server-Anfrage) und Zeitbudget je Durchgang über alle Postfächer. Ein laufender Erstimport
+ * macht nach dem Budget sofort mit dem nächsten Durchgang weiter (`pending`), sonst kommt der Job jede Minute.
+ */
+const limits = { chunk: 100, budgetMs: 40_000 };
+/** Nur für Tests: kleinere Stapel/Budget */
+export function setSyncLimitsForTests(next: Partial<typeof limits> | null): void {
+	Object.assign(limits, next ?? { chunk: 100, budgetMs: 40_000 });
+}
 /** Ordner, deren Mails Kopien aus anderen Ordnern sind oder die nicht in die App gehören */
 const SKIPPED_USES = new Set(['\\Drafts', '\\All', '\\Flagged', '\\Important']);
 const SENT_NAME = 'Gesendet (Server)';
@@ -252,7 +257,7 @@ interface RunContext {
 	}>;
 	imported: ImportedMail[];
 	deadline: number;
-	counts: { mails: number; moved: number; skipped: number; failed: number };
+	counts: { mails: number; moved: number; skipped: number; failed: number; remaining: number };
 	error: string | null;
 	/** auf dem Server verschwundene Mails (erst am Ende auswerten – sie können in einem späteren Ordner auftauchen) */
 	vanished: { id: string; path: string; uid: number }[];
@@ -277,32 +282,47 @@ function locationOf(
 	};
 }
 
-/** Einen Server-Ordner abgleichen */
-async function syncFolder(run: RunContext, path: string): Promise<void> {
+/**
+ * Einen Server-Ordner abgleichen. Neue Mails (UID über `last_uid`) zuerst, aufsteigend; danach der Bestand
+ * rückwärts (unter `low_uid`, neueste zuerst), damit beim Erstimport eines großen Postfachs die aktuellen Mails
+ * sofort da sind. Stapelweise (`chunk`): Kopfdaten und Inhalte in wenigen Server-Anfragen. Der Stand wird nach
+ * jedem Stapel gespeichert; endet das Zeitbudget, macht der nächste Durchgang dort weiter.
+ * Liefert die Zahl der noch nicht übernommenen Mails dieses Ordners.
+ */
+async function syncFolder(run: RunContext, path: string): Promise<number> {
 	const key = run.box.key;
 	const { uidValidity, uids } = await run.account.uids(path);
 	const state = await mdb().transaction(async (tx) => {
 		const [row] = await rowsOf(
 			tx,
-			sql`SELECT uid_validity, last_uid FROM imap_folder_state WHERE mailbox_key = ${key} AND path = ${path}`
+			sql`SELECT uid_validity, last_uid, low_uid FROM imap_folder_state
+				WHERE mailbox_key = ${key} AND path = ${path}`
 		);
 		let last = row ? Number(row.last_uid) : 0;
+		let low: number | null = row?.low_uid == null ? null : Number(row.low_uid);
 		if (row && Number(row.uid_validity) !== uidValidity) {
 			// UIDs neu vergeben: von vorn, Mails werden über die Message-ID wiedererkannt
 			last = 0;
+			low = null;
 			await tx.execute(
 				sql`UPDATE inbox_messages SET imap_uid = NULL WHERE mailbox_key = ${key} AND imap_path = ${path}`
 			);
 		}
 		const known = await rowsOf(
 			tx,
-			sql`SELECT id, imap_uid FROM inbox_messages
+			sql`SELECT id, imap_uid, imap_seen, imap_flagged FROM inbox_messages
 				WHERE mailbox_key = ${key} AND imap_path = ${path} AND imap_uid IS NOT NULL`
 		);
+		const flag = (v: unknown) => (v == null ? null : v === true || v === 't');
 		return {
-			first: !row,
 			last,
-			known: known.map((k) => ({ id: String(k.id), uid: Number(k.imap_uid) }))
+			low,
+			known: known.map((k) => ({
+				id: String(k.id),
+				uid: Number(k.imap_uid),
+				seen: flag(k.imap_seen),
+				flagged: flag(k.imap_flagged)
+			}))
 		};
 	});
 	const onServer = new Set(uids);
@@ -310,78 +330,169 @@ async function syncFolder(run: RunContext, path: string): Promise<void> {
 		if (!onServer.has(k.uid)) run.vanished.push({ id: k.id, path, uid: k.uid });
 	}
 	const knownUids = new Set(state.known.map((k) => k.uid));
-	const candidates = uids.filter((u) => u > state.last);
-	const fresh = candidates.filter((u) => !knownUids.has(u)).slice(0, PER_FOLDER_LIMIT);
-	const envelopes = new Map<number, Awaited<ReturnType<ImapAccount['envelopes']>>[number]>();
-	for (let i = 0; i < fresh.length; i += 100) {
-		for (const e of await run.account.envelopes(path, fresh.slice(i, i + 100)))
-			envelopes.set(e.uid, e);
-	}
-	const freshSet = new Set(fresh);
-	const stopAt = fresh.at(-1) ?? Number.POSITIVE_INFINITY;
-	let last = state.last;
-	for (const uid of candidates) {
-		if (uid > stopAt || Date.now() > run.deadline) break;
-		if (!freshSet.has(uid)) {
-			last = uid; // schon bekannt (z. B. aus der App hierher verschoben)
-			continue;
-		}
-		const env = envelopes.get(uid);
-		try {
-			if (env) await importAt(run, path, uid, env.messageId, env.seen, !state.first);
-		} catch (e) {
-			run.counts.failed++;
-			run.error = `Mail ${uid} in „${path}“ nicht übernommen: ${shortServerError(e)}`;
-			break;
-		}
-		last = uid;
-	}
-	await mdb().transaction((tx) =>
-		tx.execute(
-			sql`INSERT INTO imap_folder_state (mailbox_key, path, uid_validity, last_uid)
-				VALUES (${key}, ${path}, ${uidValidity}, ${last})
-				ON CONFLICT (mailbox_key, path) DO UPDATE
-					SET uid_validity = excluded.uid_validity, last_uid = excluded.last_uid`
-		)
-	);
-}
-
-/** Eine neue UID: bekannte Mail (Message-ID) nur verorten, sonst laden und importieren */
-async function importAt(
-	run: RunContext,
-	path: string,
-	uid: number,
-	rawMessageId: string | null,
-	seen: boolean,
-	notify: boolean
-): Promise<void> {
-	const key = run.box.key;
-	const messageId = messageIds(rawMessageId)[0] ?? null;
-	if (messageId) {
-		const [row] = await mdb().transaction((tx) =>
-			rowsOf(
-				tx,
-				sql`SELECT id FROM inbox_messages WHERE mailbox_key = ${key} AND dedupe_key = ${messageId}`
+	if (state.known.length) await syncFlags(run, path, state.known);
+	// Erstabgleich: alles bis zur höchsten UID ist Bestand (rückwärts, ohne Benachrichtigung)
+	const initial = state.low === null;
+	let last = initial ? (uids.at(-1) ?? 0) : state.last;
+	let low = initial ? last + 1 : state.low!;
+	const newer = uids.filter((u) => u > last && !knownUids.has(u));
+	const older = uids.filter((u) => u < low && !knownUids.has(u)).reverse();
+	const save = () =>
+		mdb().transaction((tx) =>
+			tx.execute(
+				sql`INSERT INTO imap_folder_state (mailbox_key, path, uid_validity, last_uid, low_uid)
+					VALUES (${key}, ${path}, ${uidValidity}, ${last}, ${low})
+					ON CONFLICT (mailbox_key, path) DO UPDATE
+						SET uid_validity = excluded.uid_validity, last_uid = excluded.last_uid,
+							low_uid = excluded.low_uid`
 			)
 		);
-		if (row) {
-			await relocate(String(row.id), locationOf(run, path, uid, [], false));
-			run.counts.moved++;
-			return;
-		}
+	let doneNewer = 0;
+	let doneOlder = 0;
+	// 1. neue Mails (aufsteigend, mit Benachrichtigung)
+	while (doneNewer < newer.length && !run.error) {
+		const chunk = newer.slice(doneNewer, doneNewer + limits.chunk);
+		const ok = await importChunk(run, path, chunk, { notify: true, backfill: false });
+		if (ok > 0) last = chunk[ok - 1]!;
+		doneNewer += ok;
+		await save();
+		if (ok < chunk.length || Date.now() > run.deadline) break;
 	}
-	const msg = await run.account.source(path, uid, INBOX_MAX_BYTES);
-	if (!msg) return;
-	const env = await run.environment();
-	const seenBy = seen ? (env.dir.entries.find((e) => e.key === key)?.userIds ?? []) : [];
-	const result = await importOne(msg, env.dir, env.spam, run.imported, {
-		key,
-		name: run.box.name,
-		address: run.box.address,
-		location: locationOf(run, path, uid, seenBy, notify)
+	// 2. Bestand (absteigend, neueste zuerst)
+	// (mindestens ein Stapel je Durchgang, damit es auch bei knappem Budget vorangeht)
+	while (doneOlder < older.length && !run.error) {
+		const chunk = older.slice(doneOlder, doneOlder + limits.chunk);
+		const ok = await importChunk(run, path, chunk, { notify: false, backfill: true });
+		if (ok > 0) low = chunk[ok - 1]!;
+		doneOlder += ok;
+		await save();
+		if (ok < chunk.length || Date.now() > run.deadline) break;
+	}
+	if (doneOlder === older.length) low = Math.min(low, 1);
+	await save();
+	return newer.length - doneNewer + (older.length - doneOlder);
+}
+
+/**
+ * Ein Stapel UIDs: Kopfdaten holen; schon bekannte Mails (Message-ID) nur verorten, die übrigen in einer
+ * Anfrage laden und importieren. Liefert, wie viele vom Anfang des Stapels erledigt sind (bei einem Fehler weniger).
+ */
+async function importChunk(
+	run: RunContext,
+	path: string,
+	chunk: number[],
+	opts: { notify: boolean; backfill: boolean }
+): Promise<number> {
+	const key = run.box.key;
+	try {
+		const envelopes = await run.account.envelopes(path, chunk);
+		const byUid = new Map(envelopes.map((e) => [e.uid, e]));
+		const ids = new Map(envelopes.map((e) => [e.uid, messageIds(e.messageId)[0] ?? null] as const));
+		const wanted = [...new Set([...ids.values()].filter((v): v is string => !!v))];
+		const existing = new Map<string, string>();
+		if (wanted.length) {
+			const rows = await mdb().transaction((tx) =>
+				rowsOf(
+					tx,
+					sql`SELECT id, dedupe_key FROM inbox_messages
+						WHERE mailbox_key = ${key} AND dedupe_key IN (${inList(wanted)})`
+				)
+			);
+			for (const r of rows) existing.set(String(r.dedupe_key), String(r.id));
+		}
+		const download = envelopes.filter((e) => {
+			const mid = ids.get(e.uid);
+			return !mid || !existing.has(mid);
+		});
+		const sources = download.length
+			? await run.account.sources(
+					path,
+					download.map((e) => ({ uid: e.uid, size: e.size })),
+					INBOX_MAX_BYTES
+				)
+			: new Map();
+		const env = download.length ? await run.environment() : null;
+		const readers = env?.dir.entries.find((e) => e.key === key)?.userIds ?? [];
+		for (const [i, uid] of chunk.entries()) {
+			try {
+				const e = byUid.get(uid);
+				if (!e) continue; // inzwischen verschwunden
+				const mid = ids.get(uid);
+				const known = mid ? existing.get(mid) : undefined;
+				if (known) {
+					await relocate(known, locationOf(run, path, uid, [], false));
+					run.counts.moved++;
+					continue;
+				}
+				const msg = sources.get(uid);
+				if (!msg || !env) continue;
+				const loc = {
+					...locationOf(run, path, uid, e.seen ? readers : [], opts.notify),
+					seen: e.seen,
+					flagged: e.flagged
+				};
+				const result = await importOne(msg, env.dir, env.spam, run.imported, {
+					key,
+					name: run.box.name,
+					address: run.box.address,
+					location: { ...loc, backfill: opts.backfill }
+				});
+				if (result === 'skipped') run.counts.skipped++;
+				else run.counts.mails++;
+			} catch (err) {
+				run.counts.failed++;
+				run.error = `Mail ${uid} in „${path}“ nicht übernommen: ${shortServerError(err)}`;
+				return i;
+			}
+		}
+		return chunk.length;
+	} catch (err) {
+		run.counts.failed++;
+		run.error = `Abruf aus „${path}“ fehlgeschlagen: ${shortServerError(err)}`;
+		return 0;
+	}
+}
+
+/**
+ * Gelesen und Markierung aus dem Mailprogramm übernehmen: nur wenn sich das Flag auf dem Server seit dem letzten
+ * Abgleich geändert hat (sonst bliebe der Gelesen-Stand je Person in der App nie bestehen). Gelesen gilt dann für
+ * alle mit Zugriff, ungelesen ebenso; der Stern folgt `\Flagged`.
+ */
+async function syncFlags(
+	run: RunContext,
+	path: string,
+	known: { id: string; uid: number; seen: boolean | null; flagged: boolean | null }[]
+): Promise<void> {
+	const flags = await run.account.flags(path);
+	const changes = known.flatMap((k) => {
+		const f = flags.get(k.uid);
+		return f && (f.seen !== k.seen || f.flagged !== k.flagged) ? [{ k, f }] : [];
 	});
-	if (result === 'skipped') run.counts.skipped++;
-	else run.counts.mails++;
+	if (!changes.length) return;
+	const readers = changes.some(({ k, f }) => f.seen && k.seen !== true)
+		? ((await run.environment()).dir.entries.find((e) => e.key === run.box.key)?.userIds ?? [])
+		: [];
+	await mdb().transaction(async (tx) => {
+		for (const { k, f } of changes) {
+			if (f.seen && k.seen !== true) {
+				for (const userId of readers) {
+					await tx.execute(
+						sql`INSERT INTO inbox_reads (inbox_message_id, user_id) VALUES (${k.id}, ${userId})
+							ON CONFLICT DO NOTHING`
+					);
+				}
+			} else if (!f.seen && k.seen === true) {
+				await tx.execute(sql`DELETE FROM inbox_reads WHERE inbox_message_id = ${k.id}`);
+			}
+			// Altbestand ohne gemerktes Flag: nur einen gesetzten Stern übernehmen
+			const starred = k.flagged === null && !f.flagged ? null : f.flagged;
+			await tx.execute(
+				sql`UPDATE inbox_messages SET imap_seen = ${f.seen}, imap_flagged = ${f.flagged},
+						starred = COALESCE(${starred}::boolean, starred)
+					WHERE id = ${k.id}`
+			);
+		}
+	});
 }
 
 /** Auf dem Server verschwundene Mails (gelöscht oder in nicht abgeglichene Ordner) → Papierkorb der App */
@@ -404,7 +515,7 @@ async function syncMailbox(
 	imported: ImportedMail[],
 	deadline: number
 ): Promise<RunContext['counts']> {
-	const counts = { mails: 0, moved: 0, skipped: 0, failed: 0 };
+	const counts = { mails: 0, moved: 0, skipped: 0, failed: 0, remaining: 0 };
 	let account: ImapAccount;
 	try {
 		account = await open(box);
@@ -442,20 +553,24 @@ async function syncMailbox(
 			].filter((p) => selectable.has(p));
 			let complete = true;
 			for (const path of paths) {
-				if (Date.now() > deadline) {
+				// der Posteingang kommt immer dran, weitere Ordner nur im Zeitbudget
+				if (path !== roles.inbox && Date.now() > deadline) {
 					complete = false;
 					break;
 				}
-				await syncFolder(run, path);
+				counts.remaining += await syncFolder(run, path);
 				if (run.error) break;
 			}
+			if (counts.remaining) complete = false;
 			// nur nach einem vollständigen Durchlauf, sonst könnte eine verschobene Mail fälschlich im Papierkorb landen
 			if (complete && !run.error) await settleVanished(run);
 			await saveImapState(box.id, {
 				status: run.error ? 'error' : 'ok',
 				message:
 					run.error ??
-					`${counts.mails} neu, ${counts.moved} verschoben${complete ? '' : ' (wird fortgesetzt)'}`,
+					(counts.remaining
+						? `Erstimport: ${counts.mails} übernommen, noch ca. ${counts.remaining} Mails`
+						: `${counts.mails} neu, ${counts.moved} verschoben${complete ? '' : ' (wird fortgesetzt)'}`),
 				trash: roles.trash,
 				junk: roles.junk,
 				archive: roles.archive
@@ -473,9 +588,9 @@ async function syncMailbox(
 /** Alle Postfächer mit eigenem IMAP-Server abgleichen (ein Fehler hält die anderen nicht auf) */
 export async function syncOwnMailboxes(
 	ctx: RequestContext
-): Promise<{ boxes: number; mails: number; skipped: number; failed: number }> {
+): Promise<{ boxes: number; mails: number; skipped: number; failed: number; remaining: number }> {
 	const boxes = await imapMailboxes();
-	const total = { boxes: boxes.length, mails: 0, skipped: 0, failed: 0 };
+	const total = { boxes: boxes.length, mails: 0, skipped: 0, failed: 0, remaining: 0 };
 	if (!boxes.length) return total;
 	let env: Promise<{
 		dir: Awaited<ReturnType<typeof loadDirectory>>;
@@ -488,12 +603,13 @@ export async function syncOwnMailboxes(
 			spam: await loadSpamEnvironment(dir.ownDomains)
 		})));
 	const imported: ImportedMail[] = [];
-	const deadline = Date.now() + RUN_BUDGET_MS;
+	const deadline = Date.now() + limits.budgetMs;
 	for (const box of boxes) {
 		const r = await syncMailbox(box, environment, imported, deadline);
 		total.mails += r.mails;
 		total.skipped += r.skipped;
 		total.failed += r.failed;
+		total.remaining += r.remaining;
 	}
 	if (imported.length) await notifyNewMail(imported, (await environment()).dir.entries);
 	if (total.mails || total.failed) {
@@ -694,4 +810,61 @@ export async function serverDeleteFolders(key: string, folderIds: string[]): Pro
 			await account.deleteFolder(path);
 		}
 	});
+}
+
+/**
+ * Gelesen bzw. Stern aus der App auf den Server übertragen (`\Seen`, `\Flagged`), damit das Mailprogramm
+ * dasselbe zeigt. Nur Mails, deren gemerktes Flag abweicht; Fehler werden nur protokolliert – in der App bleibt
+ * die Änderung, der nächste Versuch kommt bei der nächsten Änderung.
+ */
+export async function serverSetFlags(
+	ids: string[],
+	flag: 'seen' | 'flagged',
+	on: boolean
+): Promise<void> {
+	if (!ids.length) return;
+	try {
+		const rows = await mdb().transaction((tx) =>
+			rowsOf(
+				tx,
+				sql`SELECT id, mailbox_key, imap_path, imap_uid, imap_seen, imap_flagged FROM inbox_messages
+					WHERE id IN (${inList(ids)}) AND imap_path IS NOT NULL AND imap_uid IS NOT NULL`
+			)
+		);
+		const stored = (r: Record<string, unknown>) => {
+			const v = flag === 'seen' ? r.imap_seen : r.imap_flagged;
+			return v === true || v === 't';
+		};
+		const todo = rows.filter((r) => stored(r) !== on);
+		const byKey = new Map<string, typeof todo>();
+		for (const r of todo)
+			byKey.set(String(r.mailbox_key), [...(byKey.get(String(r.mailbox_key)) ?? []), r]);
+		for (const [key, list] of byKey) {
+			const box = await serverBox(key);
+			if (!box) continue;
+			const byPath = new Map<string, typeof list>();
+			for (const r of list)
+				byPath.set(String(r.imap_path), [...(byPath.get(String(r.imap_path)) ?? []), r]);
+			await onServer(box, async (account) => {
+				for (const [path, items] of byPath) {
+					await account.setFlag(
+						path,
+						items.map((r) => Number(r.imap_uid)),
+						flag,
+						on
+					);
+				}
+			});
+			const done = list.map((r) => String(r.id));
+			await mdb().transaction((tx) =>
+				tx.execute(
+					flag === 'seen'
+						? sql`UPDATE inbox_messages SET imap_seen = ${on} WHERE id IN (${inList(done)})`
+						: sql`UPDATE inbox_messages SET imap_flagged = ${on} WHERE id IN (${inList(done)})`
+				)
+			);
+		}
+	} catch (e) {
+		console.error('[messages] Flag auf dem Mailserver setzen:', shortServerError(e));
+	}
 }

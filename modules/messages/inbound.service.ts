@@ -47,6 +47,7 @@ import {
 import { isValidDomain } from './sender';
 import { loadSettings } from './sender.service';
 import { evaluateSpam, loadSpamEnvironment, type SpamEnvironment } from './spam.service';
+import type { SpamVerdict } from './spam-rules';
 
 const mdb = () => moduleDb(MODULE_ID);
 const system = () => core.auth.systemContext(MODULE_ID);
@@ -211,8 +212,16 @@ export interface MailLocation {
 	archive: boolean;
 	/** auf dem Server schon gelesen → für diese Konten als gelesen übernehmen */
 	seenBy: string[];
+	/** Flags auf dem Server (für den laufenden Abgleich gemerkt) */
+	seen?: boolean;
+	flagged?: boolean;
 	/** Benachrichtigen (nicht beim ersten Abgleich eines Ordners) */
 	notify: boolean;
+	/**
+	 * Bestand beim Erstimport: keine Spam-Regeln (sonst schlüge z. B. „viele Mails desselben Absenders in einer
+	 * Stunde“ an) – Spam ist nur, was auf dem Server im Spam-Ordner liegt.
+	 */
+	backfill?: boolean;
 }
 
 /** Eine Mail importieren: `true` = erledigt (verschieben), `false` = übersprungen (auch verschieben) */
@@ -225,7 +234,9 @@ export async function importOne(
 ): Promise<'imported' | 'skipped'> {
 	const parsed = await parseInbound(msg.source);
 	if (parsed.ownNotification) return 'skipped';
-	const verdict = await evaluateSpam(spamEnv, parsed);
+	const verdict: SpamVerdict = fixed?.location?.backfill
+		? { spam: false, score: 0, source: null, reasons: [] }
+		: await evaluateSpam(spamEnv, parsed);
 	const candidates = [
 		...parsed.envelopeTo,
 		...parsed.to.map((a) => a.address),
@@ -278,7 +289,8 @@ export async function importOne(
 							in_reply_to, references_list, thread_id, from_address, from_name, reply_to, to_list, cc_list,
 							subject, body_html, body_text, received_at, size, spam, auto_submitted, auth_result,
 							unassigned_reason, truncated, skipped_attachments, blocked_images,
-							spam_score, spam_reasons, spam_source, folder_id, imap_path, imap_uid, deleted_at, archived_at)
+							spam_score, spam_reasons, spam_source, folder_id, imap_path, imap_uid, deleted_at, archived_at,
+							imap_seen, imap_flagged, starred)
 						VALUES (${id}, ${target.key}, ${target.address}, ${dedupeKey}, ${parsed.messageId},
 							${parsed.inReplyTo}, ${parsed.references.join(' ') || null}, ${threadId},
 							${from.address}, ${from.name}, ${parsed.replyTo},
@@ -291,7 +303,8 @@ export async function importOne(
 							${sanitized.blockedImages},
 							${verdict.score}, ${JSON.stringify(verdict.reasons)}::jsonb, ${verdict.source},
 							${loc?.folderId ?? null}, ${loc?.path ?? null}, ${loc?.uid ?? null},
-							${loc?.trash ? sql`now()` : null}, ${loc?.archive ? sql`now()` : null})
+							${loc?.trash ? sql`now()` : null}, ${loc?.archive ? sql`now()` : null},
+							${loc?.seen ?? null}, ${loc?.flagged ?? null}, ${loc?.flagged === true})
 						ON CONFLICT (mailbox_key, dedupe_key) DO NOTHING
 						RETURNING id`
 				);
@@ -363,11 +376,16 @@ export async function relocate(id: string, loc: MailLocation): Promise<void> {
 }
 
 let current: Promise<PollResult> | null = null;
+/** Pause bis zum nächsten Durchgang eines laufenden Erstimports (`null` = keine Abrufe im Hintergrund, für Tests) */
+let continueDelayMs: number | null = 1000;
+export function setContinueDelayForTests(ms: number | null): void {
+	continueDelayMs = ms;
+}
 let lastSoon = 0;
 
 /** Abgleich sofort im Hintergrund anstoßen (beim Öffnen des Posteingangs), höchstens alle 20 s */
 export function pollSoon(): void {
-	if (current || Date.now() - lastSoon < 20_000) return;
+	if (continueDelayMs === null || current || Date.now() - lastSoon < 20_000) return;
 	lastSoon = Date.now();
 	void pollInbox(system()).catch(() => undefined);
 }
@@ -381,6 +399,12 @@ export function pollInbox(ctx: RequestContext): Promise<PollResult> {
 		current = runPoll(ctx)
 			.then(async (r) => {
 				await savePollState('ok', r.message);
+				// Erstimport läuft noch: gleich weiter statt erst beim nächsten Job in einer Minute
+				if (r.pending && continueDelayMs !== null) {
+					setTimeout(() => {
+						if (!current) void pollInbox(system()).catch(() => undefined);
+					}, continueDelayMs);
+				}
 				return r;
 			})
 			.catch(async (e: unknown) => {
@@ -415,8 +439,9 @@ async function runPoll(ctx: RequestContext): Promise<PollResult> {
 			skipped: own.skipped,
 			failed: own.failed,
 			message: own.boxes
-				? `${own.mails} Mails aus ${own.boxes} eigenen Postfächern übernommen${own.failed ? `, ${own.failed} Fehler` : ''}`
-				: 'Posteingang ist ausgeschaltet'
+				? `${own.mails} Mails aus ${own.boxes} eigenen Postfächern übernommen${own.failed ? `, ${own.failed} Fehler` : ''}${own.remaining ? `; Erstimport: noch ca. ${own.remaining}` : ''}`
+				: 'Posteingang ist ausgeschaltet',
+			pending: own.remaining > 0
 		};
 	}
 	const catchAll = await runCatchAll(ctx, cfg);
@@ -425,8 +450,9 @@ async function runPoll(ctx: RequestContext): Promise<PollResult> {
 		skipped: catchAll.skipped + own.skipped,
 		failed: catchAll.failed + own.failed,
 		message: own.boxes
-			? `${catchAll.message}; ${own.mails} aus eigenen Postfächern`
-			: catchAll.message
+			? `${catchAll.message}; ${own.mails} aus eigenen Postfächern${own.remaining ? ` (Erstimport: noch ca. ${own.remaining})` : ''}`
+			: catchAll.message,
+		pending: own.remaining > 0
 	};
 }
 

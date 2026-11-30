@@ -7,7 +7,7 @@
  * - Passwort nie in Antworten, verworfen bei neuem Server; Versand über das Postfach-SMTP; Verbindungstest;
  *   Freigabe an eine Rolle; ein kaputter Server hält andere nicht auf
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { core, moduleDb, rowsOf } from '$lib/sdk/server';
 import type { RequestContext } from '$lib/sdk/types';
@@ -20,13 +20,16 @@ import {
 	setImapConnectorForTests,
 	setSmtpVerifierForTests
 } from '$modules/messages/imap.client';
+import { setSyncLimitsForTests } from '$modules/messages/imap-sync.service';
+import { setContinueDelayForTests } from '$modules/messages/inbound.service';
 import messagesModule from '$modules/messages/module';
 import type {
 	ExtraMailbox,
 	InboxListResponse,
 	InboxSummary,
 	MailboxesResponse,
-	MailboxServerTest
+	MailboxServerTest,
+	PollResult
 } from '$modules/messages/schemas';
 import {
 	bootstrapAdmin,
@@ -40,6 +43,7 @@ import {
 	installFakeStorage,
 	registerCoreApi,
 	registerModule,
+	resetAllForTests,
 	schema,
 	setMailTransportForTests,
 	setSettings,
@@ -58,6 +62,7 @@ let teamRoleId = '';
 interface FakeMail {
 	source: Buffer;
 	seen: boolean;
+	flagged?: boolean;
 	messageId: string;
 }
 interface FakeFolder {
@@ -103,6 +108,15 @@ function mail(s: FakeServer, path: string, subject: string, seen = false): strin
 	f.mails.set(f.next++, { source, seen, messageId });
 	return messageId;
 }
+/** Mail auf dem Server (wie im Mailprogramm) */
+function serverMail(s: FakeServer, subject: string): FakeMail {
+	for (const f of s.folders.values()) {
+		for (const m of f.mails.values())
+			if (m.source.toString().includes(`Subject: ${subject}\r`)) return m;
+	}
+	throw new Error(`${subject} fehlt`);
+}
+
 /** Wo liegt die Mail auf dem Server? */
 function whereIs(s: FakeServer, subject: string): string | null {
 	for (const [path, f] of s.folders) {
@@ -155,13 +169,41 @@ function fakeAccount(s: FakeServer): ImapAccount {
 				.filter((u) => f.mails.has(u))
 				.map((u) => {
 					const m = f.mails.get(u)!;
-					return { uid: u, size: m.source.length, messageId: m.messageId, seen: m.seen };
+					return {
+						uid: u,
+						size: m.source.length,
+						messageId: m.messageId,
+						seen: m.seen,
+						flagged: m.flagged ?? false
+					};
 				});
 		},
-		async source(path, uid) {
-			s.sourceCalls++;
-			const m = folder(path).mails.get(uid);
-			return m ? { uid, size: m.source.length, source: m.source, truncated: false } : null;
+		async flags(path) {
+			const f = folder(path);
+			return new Map(
+				[...f.mails].map(([uid, m]) => [uid, { seen: m.seen, flagged: m.flagged ?? false }])
+			);
+		},
+		async setFlag(path, uids, flag, on) {
+			const f = folder(path);
+			for (const u of uids) {
+				const m = f.mails.get(u);
+				if (!m) continue;
+				if (flag === 'seen') m.seen = on;
+				else m.flagged = on;
+			}
+		},
+		async sources(path, items) {
+			const out = new Map<
+				number,
+				{ uid: number; size: number; source: Buffer; truncated: boolean }
+			>();
+			for (const { uid } of items) {
+				s.sourceCalls++;
+				const m = folder(path).mails.get(uid);
+				if (m) out.set(uid, { uid, size: m.source.length, source: m.source, truncated: false });
+			}
+			return out;
 		},
 		async move(path, uids, destination) {
 			const src = folder(path);
@@ -270,6 +312,8 @@ let srv: FakeServer;
 const logins: string[] = [];
 
 beforeAll(async () => {
+	// Erstimport nicht im Hintergrund fortsetzen (die Tests rufen selbst ab)
+	setContinueDelayForTests(null);
 	setMailTransportForTests({ sendMail: async () => undefined });
 	setImapAccountForTests(async (cfg) => {
 		const s = servers[cfg.host];
@@ -510,6 +554,58 @@ describe('App → Server', () => {
 	});
 });
 
+describe('Gelesen und Markierung in beide Richtungen', () => {
+	it('im Mailprogramm gelesen/ungelesen/markiert → App; in der App gelesen/ungelesen/Stern → Server', async () => {
+		resetAllForTests();
+		const m = serverMail(srv, 'Packliste');
+		const item = async () => (await list(lager.key)).find((i) => i.subject === 'Packliste')!;
+		// Thunderbird: gelesen + markiert
+		m.seen = true;
+		m.flagged = true;
+		await poll();
+		expect((await item()).read).toBe(true);
+		expect((await item()).starred).toBe(true);
+		// Thunderbird: wieder ungelesen, Markierung weg
+		m.seen = false;
+		m.flagged = false;
+		await poll();
+		expect((await item()).read).toBe(false);
+		expect((await item()).starred).toBe(false);
+		// ohne Änderung auf dem Server bleibt der eigene Stand in der App
+		const id = (await item()).id;
+		await data(
+			await M('fred', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'read' } }),
+			404
+		);
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'read' } }),
+			201
+		);
+		expect(m.seen).toBe(true); // App → Server
+		await poll();
+		expect((await item()).read).toBe(true);
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'unread' } }),
+			201
+		);
+		expect(m.seen).toBe(false);
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'star' } }),
+			201
+		);
+		expect(m.flagged).toBe(true);
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'unstar' } }),
+			201
+		);
+		expect(m.flagged).toBe(false);
+		// Öffnen markiert auch auf dem Server als gelesen (im Hintergrund)
+		await data(await M('rita', `/inbox/${id}`));
+		for (let i = 0; i < 50 && !m.seen; i++) await new Promise((r) => setTimeout(r, 20));
+		expect(m.seen).toBe(true);
+	});
+});
+
 describe('Mailprogramm-Funktionen', () => {
 	it('Archiv (auch auf dem Server), Stern, Wiedervorlage, Kategorie, Extern, alle Posteingänge', async () => {
 		const id = await idOf(lager.key, 'Packliste');
@@ -618,7 +714,78 @@ describe('Mailprogramm-Funktionen', () => {
 	});
 });
 
+describe('Erstimport eines großen Postfachs', () => {
+	it('neueste zuerst, stapelweise, Fortschritt, ohne Spam-Fehlalarm, am Ende vollständig', async () => {
+		const big = server('imap.gross.test');
+		// 250 Mails desselben Absenders: die Regel „viele Mails in einer Stunde“ darf beim Bestand nicht greifen
+		for (let i = 1; i <= 250; i++)
+			mail(big, 'INBOX', `Altmail ${String(i).padStart(3, '0')}`, i % 2 === 0);
+		const box = await data<ExtraMailbox>(
+			await M('admin', '/admin/mailboxes', {
+				method: 'POST',
+				json: {
+					name: 'Archivpostfach',
+					address: 'archiv@lager.test',
+					shares: [{ type: 'role', id: teamRoleId, level: 'read' }],
+					imap: imap('imap.gross.test')
+				}
+			}),
+			201
+		);
+		resetAllForTests(); // Ratenbegrenzung von „Jetzt abrufen“
+		setSyncLimitsForTests({ chunk: 100, budgetMs: 1 });
+		try {
+			const first = await data<PollResult>(
+				await M('admin', '/inbox/poll', { method: 'POST' }),
+				201
+			);
+			expect(first.pending).toBe(true);
+			expect(first.message).toContain('noch ca. 150');
+			const page = await data<InboxListResponse>(
+				await M('rita', `/inbox?mailbox=${encodeURIComponent(box.key)}&limit=100`)
+			);
+			expect(page.total).toBe(100);
+			// die neuesten 100 (151–250) sind zuerst da
+			expect(page.items.map((i) => i.subject).sort()[0]).toBe('Altmail 151');
+			expect(page.items.some((i) => i.subject === 'Altmail 250')).toBe(true);
+			// Gelesen vom Server übernommen
+			expect(page.items.find((i) => i.subject === 'Altmail 250')!.read).toBe(true);
+			expect(page.items.find((i) => i.subject === 'Altmail 249')!.read).toBe(false);
+			// eine neue Mail während des Erstimports kommt sofort mit
+			mail(big, 'INBOX', 'Ganz neu');
+			const second = await data<PollResult>(
+				await M('admin', '/inbox/poll', { method: 'POST' }),
+				201
+			);
+			expect(second.pending).toBe(true);
+			const neu = await data<InboxListResponse>(
+				await M(
+					'rita',
+					`/inbox?mailbox=${encodeURIComponent(box.key)}&search=${encodeURIComponent('Ganz neu')}`
+				)
+			);
+			expect(neu.total).toBe(1);
+			const third = await data<PollResult>(
+				await M('admin', '/inbox/poll', { method: 'POST' }),
+				201
+			);
+			expect(third.pending).toBe(false);
+			const all = await data<InboxListResponse>(
+				await M('rita', `/inbox?mailbox=${encodeURIComponent(box.key)}&limit=1`)
+			);
+			expect(all.total).toBe(251);
+			const spam = await data<InboxListResponse>(
+				await M('rita', `/inbox?mailbox=${encodeURIComponent(box.key)}&filter=spam`)
+			);
+			expect(spam.total).toBe(0);
+		} finally {
+			setSyncLimitsForTests(null);
+		}
+	});
+});
+
 describe('Verwaltung und Versand', () => {
+	beforeEach(() => resetAllForTests());
 	it('kaputter Server: Status „error“, andere Postfächer laufen weiter', async () => {
 		server('imap.kaputt.test').fail = true;
 		const kaputt = await data<ExtraMailbox>(

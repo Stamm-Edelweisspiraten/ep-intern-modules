@@ -145,8 +145,8 @@ export const INBOX_TRASH_DAYS = 30;
 export const INBOX_SPAM_DAYS = 30;
 /** Größere Mails werden nur angeschnitten übernommen (Kopf + Anfang, ohne Anhänge) */
 export const INBOX_MAX_BYTES = 25 * 1024 * 1024;
-/** Mails je Abruf (der Rest folgt beim nächsten Lauf) */
-export const INBOX_FETCH_LIMIT = 50;
+/** Mails je Abruf des Catch-all-Postfachs (der Rest folgt beim nächsten Lauf) */
+export const INBOX_FETCH_LIMIT = 200;
 /** Länge des Inhalts in Benachrichtigungen */
 export const NOTIFY_TEXT_MAX = 4000;
 /** Eingebettete Bilder (cid) bis zu dieser Größe werden in der Ansicht angezeigt */
@@ -770,6 +770,8 @@ export interface PollResult {
 	skipped: number;
 	failed: number;
 	message: string;
+	/** Erstimport eines Postfachs läuft noch (der nächste Durchgang startet sofort) */
+	pending?: boolean;
 }
 
 // --- Zusätzliche Postfächer und Weiterleitungen (Verwaltung) ---------------------------------

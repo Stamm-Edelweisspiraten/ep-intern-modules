@@ -26,7 +26,7 @@ import {
 	PLAIN_TEXT_HTML_PREFIX,
 	quoteForEditor
 } from './html';
-import { serverMoveMails } from './imap-sync.service';
+import { serverMoveMails, serverSetFlags } from './imap-sync.service';
 import { loadInboxConfig, pollSoon } from './inbound.service';
 import { notifyNewMail } from './inbox-notify.service';
 import { isSharedMailbox, prefixedSubject, UNASSIGNED } from './mailbox';
@@ -427,6 +427,8 @@ function spamReasonsOf(v: unknown): InboxDetail['spamReasons'] {
 
 export async function getInboxMessage(ctx: RequestContext, id: string): Promise<InboxDetail> {
 	const { row, box } = await loadInboxRow(ctx, id);
+	// Öffnen = gelesen, auch im Mailprogramm (im Hintergrund, das Öffnen soll nicht warten)
+	if (row.imap_path != null && row.imap_seen !== true) void serverSetFlags([id], 'seen', true);
 	const userId = ctx.userId ?? '';
 	const threadId = str(row.thread_id);
 	const data = await mdb().transaction(async (tx) => {
@@ -553,6 +555,7 @@ export async function setRead(
 	read: boolean
 ): Promise<{ read: boolean }> {
 	await loadInboxRow(ctx, id);
+	await serverSetFlags([id], 'seen', read);
 	const userId = ctx.userId ?? '';
 	await mdb().transaction((tx) =>
 		tx.execute(

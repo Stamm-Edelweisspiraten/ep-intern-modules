@@ -357,7 +357,7 @@ Zusatzpostfächer erweitern** (keine zweite Konten-Verwaltung); ohne Zugangsdate
   kaputter Server, Passwort nie in Antworten/verschlüsselt/verworfen, Versand über Postfach-SMTP, Verbindungstest, Rollen-Freigabe),
   `tests/unit/messages-inbox-keys.test.ts`; Core `tests/integration/mail-transport.test.ts`.
 - **Offen**: keine Kopie gesendeter Mails im „Gesendet“-Ordner des IMAP-Servers (APPEND); kein IMAP IDLE (1 min bzw. beim Öffnen); nur Passwort-Anmeldung
-  (kein OAuth); Gelesen-Status nur beim ersten Import vom Server, nie zurück; SMTP ohne Pool (neue Verbindung je Mail); eine dauerhaft kaputte Mail hält
+  (kein OAuth); SMTP ohne Pool (neue Verbindung je Mail); eine dauerhaft kaputte Mail hält
   ihr Postfach auf (Status zeigt sie); Server-Ordner mit mehr als 3 Ebenen werden flach; Mehrinstanz-Betrieb (Sperre je Prozess); 3-Spalten-Ansicht und Schnellaktionen nicht per E2E geprüft.
 
 ## Mailprogramm-Funktionen und Design nach Referenz (2026-11-30, v1.8.0, Migr. 0007)
@@ -389,3 +389,20 @@ Nutzerwunsch: Design und Bedienung eng an einer Referenz-Mail-App (Screenshots),
 - **Offen**: Termin/Anrufen in der Kontaktspalte (keine Daten), Vorschaubilder für Anhänge, Stern ↔ `\Flagged`, Entwurfs-Anhänge, Suche über alle
   Postfächer im Volltext.
 
+
+## Schneller Erstimport und Gelesen/Stern in beide Richtungen (2026-11-30, v1.8.0, Migr. 0007)
+Nutzerwunsch: bestehende Postfächer mit tausenden Mails sollen schnell übernommen werden; in Thunderbird gelesene Mails sollen hier gelesen sein.
+- **Erstimport** (`syncFolder`/`importChunk`): Stapel zu 100 Mails – Kopfdaten in einer Anfrage, bekannte Message-IDs nur verorten, die übrigen
+  Inhalte in wenigen Anfragen (`ImapAccount.sources`, Gruppen bis 40 MB; zu große angeschnitten). **Neueste zuerst**: `imap_folder_state.low_uid`
+  merkt, wie weit der Bestand rückwärts geladen ist (`NULL` = Erstabgleich, 1 = vollständig), `last_uid` die neuen Mails darüber (die immer zuerst
+  kommen, mit Benachrichtigung). Stand nach jedem Stapel gespeichert; Zeitbudget 40 s je Durchgang, Posteingang und mindestens ein Stapel immer.
+  Läuft der Erstimport noch (`PollResult.pending`), startet der nächste Durchgang nach 1 s statt nach einer Minute; Status „Erstimport: … noch ca. N
+  Mails“. Beim Bestand (`MailLocation.backfill`) **keine Spam-Regeln** (sonst schlüge „viele Mails desselben Absenders“ an) und keine
+  Benachrichtigung – Spam ist dort nur der Spam-Ordner des Servers. Gemessen gegen GreenMail: 600 Mails in 2,4 s. Catch-all: 200 Mails je Abruf.
+- **Gelesen und Stern** (`inbox_messages.imap_seen|imap_flagged` = zuletzt bekannte Server-Flags): jeder Durchgang holt die Flags des Ordners
+  (`ImapAccount.flags`, eine Anfrage) und übernimmt nur **Änderungen** auf dem Server: `\Seen` gesetzt → gelesen für alle mit Zugriff, entfernt →
+  ungelesen für alle; `\Flagged` = Stern. Ohne Änderung bleibt der Gelesen-Stand je Person in der App. App → Server (`serverSetFlags`, nur bei
+  abweichendem Flag, Fehler nur protokolliert): Öffnen (im Hintergrund), Gelesen/Ungelesen (einzeln und Sammelaktion), Stern.
+- `pollSoon` und die Fortsetzung sind in Tests abschaltbar (`setContinueDelayForTests(null)`), Stapel/Budget über `setSyncLimitsForTests`.
+- **Tests**: großes Postfach (250 Mails: neueste zuerst, Fortschritt, „Ganz neu“ während des Imports, Gelesen übernommen, kein Spam), Gelesen/Stern in
+  beide Richtungen inkl. Öffnen.
