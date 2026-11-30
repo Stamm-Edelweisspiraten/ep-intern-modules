@@ -207,6 +207,8 @@ export interface MailLocation {
 	spam: boolean;
 	/** liegt im Papierkorb des Servers */
 	trash: boolean;
+	/** liegt im Archiv-Ordner des Servers */
+	archive: boolean;
 	/** auf dem Server schon gelesen → für diese Konten als gelesen übernehmen */
 	seenBy: string[];
 	/** Benachrichtigen (nicht beim ersten Abgleich eines Ordners) */
@@ -276,7 +278,7 @@ export async function importOne(
 							in_reply_to, references_list, thread_id, from_address, from_name, reply_to, to_list, cc_list,
 							subject, body_html, body_text, received_at, size, spam, auto_submitted, auth_result,
 							unassigned_reason, truncated, skipped_attachments, blocked_images,
-							spam_score, spam_reasons, spam_source, folder_id, imap_path, imap_uid, deleted_at)
+							spam_score, spam_reasons, spam_source, folder_id, imap_path, imap_uid, deleted_at, archived_at)
 						VALUES (${id}, ${target.key}, ${target.address}, ${dedupeKey}, ${parsed.messageId},
 							${parsed.inReplyTo}, ${parsed.references.join(' ') || null}, ${threadId},
 							${from.address}, ${from.name}, ${parsed.replyTo},
@@ -289,7 +291,7 @@ export async function importOne(
 							${sanitized.blockedImages},
 							${verdict.score}, ${JSON.stringify(verdict.reasons)}::jsonb, ${verdict.source},
 							${loc?.folderId ?? null}, ${loc?.path ?? null}, ${loc?.uid ?? null},
-							${loc?.trash ? sql`now()` : null})
+							${loc?.trash ? sql`now()` : null}, ${loc?.archive ? sql`now()` : null})
 						ON CONFLICT (mailbox_key, dedupe_key) DO NOTHING
 						RETURNING id`
 				);
@@ -351,6 +353,7 @@ export async function relocate(id: string, loc: MailLocation): Promise<void> {
 			sql`UPDATE inbox_messages SET imap_path = ${loc.path}, imap_uid = ${loc.uid},
 					folder_id = ${loc.folderId},
 					deleted_at = CASE WHEN ${loc.trash} THEN COALESCE(deleted_at, now()) ELSE NULL END,
+					archived_at = CASE WHEN ${loc.archive} THEN COALESCE(archived_at, now()) ELSE NULL END,
 					spam = CASE WHEN ${loc.spam} THEN true WHEN spam_source IN ('server', 'user') THEN false ELSE spam END,
 					spam_source = CASE WHEN ${loc.spam} AND NOT spam THEN 'server'
 						WHEN NOT ${loc.spam} AND spam_source IN ('server', 'user') THEN NULL ELSE spam_source END

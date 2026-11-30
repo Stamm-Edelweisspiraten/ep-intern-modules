@@ -86,6 +86,7 @@ interface Roles {
 	inbox: string;
 	trash: string | null;
 	junk: string | null;
+	archive: string | null;
 	/** Ordner, die als App-Ordner erscheinen (inkl. Gesendet und reiner Container) */
 	mapped: ImapFolderInfo[];
 }
@@ -96,14 +97,16 @@ function rolesOf(folders: ImapFolderInfo[]): Roles {
 	const inbox = byUse('\\Inbox') ?? INBOX;
 	const trash = byUse('\\Trash');
 	const junk = byUse('\\Junk');
+	const archive = byUse('\\Archive');
 	const mapped = folders.filter(
 		(f) =>
 			f.path !== inbox &&
 			f.path !== trash &&
 			f.path !== junk &&
+			f.path !== archive &&
 			!SKIPPED_USES.has(f.specialUse ?? '')
 	);
-	return { inbox, trash, junk, mapped };
+	return { inbox, trash, junk, archive, mapped };
 }
 
 const depthOf = (f: ImapFolderInfo) => (f.parentPath ? f.parentPath.split(f.delimiter).length : 0);
@@ -268,6 +271,7 @@ function locationOf(
 		folderId: run.folders.get(path) ?? null,
 		spam: path === run.roles.junk,
 		trash: path === run.roles.trash,
+		archive: path === run.roles.archive,
 		seenBy,
 		notify
 	};
@@ -433,6 +437,7 @@ async function syncMailbox(
 				roles.inbox,
 				...roles.mapped.map((f) => f.path),
 				...(roles.junk ? [roles.junk] : []),
+				...(roles.archive ? [roles.archive] : []),
 				...(roles.trash ? [roles.trash] : [])
 			].filter((p) => selectable.has(p));
 			let complete = true;
@@ -452,7 +457,8 @@ async function syncMailbox(
 					run.error ??
 					`${counts.mails} neu, ${counts.moved} verschoben${complete ? '' : ' (wird fortgesetzt)'}`,
 				trash: roles.trash,
-				junk: roles.junk
+				junk: roles.junk,
+				archive: roles.archive
 			});
 		});
 	} catch (e) {
@@ -533,7 +539,9 @@ export type ServerTarget =
 	| { trash: true }
 	| { restore: true }
 	| { junk: true }
-	| { unjunk: true };
+	| { unjunk: true }
+	| { archive: true }
+	| { unarchive: true };
 
 /**
  * Mails auf dem Server verschieben (vor der Änderung in der App). Mails ohne Server-Ort und Postfächer ohne
@@ -576,6 +584,13 @@ export async function serverMoveMails(ids: string[], target: ServerTarget): Prom
 							? await pathOfFolder(r.folder_id == null ? null : String(r.folder_id))
 							: null;
 				} else if ('unjunk' in target) dst = src === box.junk ? INBOX : null;
+				else if ('archive' in target) dst = box.archive;
+				else if ('unarchive' in target) {
+					dst =
+						src === box.archive
+							? await pathOfFolder(r.folder_id == null ? null : String(r.folder_id))
+							: null;
+				}
 				if (!dst || dst === src) continue;
 				const g = groups.get(`${src}\n${dst}`) ?? { src, dst, uids: [], ids: [] };
 				g.uids.push(Number(r.imap_uid));

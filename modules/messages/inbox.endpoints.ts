@@ -9,10 +9,12 @@ import { z } from 'zod';
 import { type AnyApiEndpoint, core, defineEndpoint, errors } from '$lib/sdk/server';
 import {
 	bulkAction,
+	categorizeMails,
 	createFolder,
 	deleteFolder,
 	folderDetails,
 	moveMails,
+	snoozeMails,
 	updateFolder
 } from './folders.service';
 import { pollInbox, testConnection } from './inbound.service';
@@ -25,15 +27,20 @@ import {
 	listInbox,
 	listMailboxes,
 	listMailboxSent,
+	senderInfo,
 	setDeleted,
 	setRead
 } from './inbox.service';
+import { deleteDraft, getDraft, listDrafts, saveCategories, saveDraft } from './organize.service';
 import {
 	assignInput,
 	attachmentParams,
 	bulkInput,
+	categoriesInput,
+	categoryInput,
 	composeQuery,
 	detailsQuery,
+	draftInput,
 	folderCreateInput,
 	folderUpdateInput,
 	idParams,
@@ -43,6 +50,7 @@ import {
 	PERM_INBOX_MANAGE,
 	PERM_SEND,
 	senderRuleInput,
+	snoozeInput,
 	spamMarkInput
 } from './schemas';
 import { createSenderRule, deleteSenderRule, listSenderRules, markSpam } from './spam.service';
@@ -181,6 +189,86 @@ export const inboxEndpoints: AnyApiEndpoint[] = [
 	}),
 	defineEndpoint({
 		method: 'POST',
+		path: '/inbox/snooze',
+		summary: 'Wiedervorlage setzen bzw. aufheben (bis dahin aus dem Posteingang ausgeblendet)',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: WRITE_LIMIT,
+		body: snoozeInput,
+		handler: ({ ctx, body }) => snoozeMails(ctx, body)
+	}),
+	defineEndpoint({
+		method: 'POST',
+		path: '/inbox/category',
+		summary: 'Kategorie markierter Mails setzen bzw. entfernen',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: WRITE_LIMIT,
+		body: categoryInput,
+		handler: ({ ctx, body }) => categorizeMails(ctx, body)
+	}),
+	defineEndpoint({
+		method: 'PUT',
+		path: '/categories',
+		summary: 'Kategorien ersetzen (Name, Farbe, Reihenfolge; entfernte verschwinden von den Mails)',
+		tags,
+		permission: PERM_INBOX_MANAGE,
+		rateLimit: WRITE_LIMIT,
+		body: categoriesInput,
+		handler: ({ body }) => saveCategories(body)
+	}),
+	defineEndpoint({
+		method: 'GET',
+		path: '/drafts',
+		summary: 'Eigene Entwürfe (neueste zuerst)',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: READ_LIMIT,
+		handler: ({ ctx }) => listDrafts(ctx)
+	}),
+	defineEndpoint({
+		method: 'POST',
+		path: '/drafts',
+		summary: 'Entwurf anlegen',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: WRITE_LIMIT,
+		body: draftInput,
+		handler: ({ ctx, body }) => saveDraft(ctx, null, body)
+	}),
+	defineEndpoint({
+		method: 'GET',
+		path: '/drafts/:id',
+		summary: 'Eigenen Entwurf laden',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: READ_LIMIT,
+		params: idParams,
+		handler: ({ ctx, params }) => getDraft(ctx, params.id)
+	}),
+	defineEndpoint({
+		method: 'PUT',
+		path: '/drafts/:id',
+		summary: 'Eigenen Entwurf speichern',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: WRITE_LIMIT,
+		params: idParams,
+		body: draftInput,
+		handler: ({ ctx, params, body }) => saveDraft(ctx, params.id, body)
+	}),
+	defineEndpoint({
+		method: 'DELETE',
+		path: '/drafts/:id',
+		summary: 'Eigenen Entwurf löschen',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: WRITE_LIMIT,
+		params: idParams,
+		handler: ({ ctx, params }) => deleteDraft(ctx, params.id)
+	}),
+	defineEndpoint({
+		method: 'POST',
 		path: '/inbox/spam',
 		summary:
 			'Markierte Nachrichten als Spam bzw. kein Spam; mit `remember` kommt der Absender auf die Sperr- bzw. Vertrauensliste',
@@ -229,6 +317,16 @@ export const inboxEndpoints: AnyApiEndpoint[] = [
 		rateLimit: READ_LIMIT,
 		params: idParams,
 		handler: ({ ctx, params }) => getInboxMessage(ctx, params.id)
+	}),
+	defineEndpoint({
+		method: 'GET',
+		path: '/inbox/:id/sender',
+		summary: 'Absender einer Mail mit seinen letzten Mails (Kontaktspalte)',
+		tags,
+		permission: PERM_SEND,
+		rateLimit: READ_LIMIT,
+		params: idParams,
+		handler: ({ ctx, params }) => senderInfo(ctx, params.id)
 	}),
 	defineEndpoint({
 		method: 'GET',

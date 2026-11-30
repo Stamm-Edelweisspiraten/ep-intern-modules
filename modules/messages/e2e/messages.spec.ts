@@ -125,16 +125,16 @@ test('Neue Nachricht: freie Adresse als Chip, Vorschau zeigt die Mail', async ({
 	await to.fill('Gast@Extern.test');
 	await expect(page.getByRole('option', { name: /gast@extern\.test/ })).toBeVisible();
 	await to.press('Enter');
-	const chips = page.getByRole('list', { name: 'Empfänger' });
-	await expect(chips.getByText('gast@extern.test')).toBeVisible();
+	// Chip mit Entfernen-Knopf in der Zeile „An“
+	await expect(page.getByRole('button', { name: 'gast@extern.test entfernen' })).toBeVisible();
 	await expect(page.getByText(/1\s+einzelne Adresse/)).toBeVisible();
 
 	await page.getByLabel('Betreff').fill('Hallo Gäste');
-	await page.getByRole('tab', { name: 'Vorschau' }).click();
+	// Vorschau ist ein Umschalter in der Leiste unten
+	await page.getByRole('button', { name: 'Vorschau' }).click();
 	const frame = page.frameLocator('iframe[title="Vorschau der E-Mail"]');
-	await expect(page.getByText('Hallo Gäste', { exact: true })).toBeVisible();
 	await expect(frame.locator('body')).toBeVisible();
-	await page.getByRole('tab', { name: 'Schreiben' }).click();
+	await page.getByRole('button', { name: 'Vorschau' }).click();
 	await expect(page.getByLabel('Betreff')).toHaveValue('Hallo Gäste');
 });
 

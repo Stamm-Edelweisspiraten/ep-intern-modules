@@ -41,3 +41,38 @@ CREATE TABLE IF NOT EXISTS imap_folder_state (
 	last_uid bigint NOT NULL DEFAULT 0,
 	PRIMARY KEY (mailbox_key, path)
 );
+
+-- Mailprogramm-Funktionen: Archiv, Markierung (Stern), Wiedervorlage, Kategorie – gemeinsam für alle mit Zugriff
+ALTER TABLE inbox_messages ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+ALTER TABLE inbox_messages ADD COLUMN IF NOT EXISTS starred boolean NOT NULL DEFAULT false;
+ALTER TABLE inbox_messages ADD COLUMN IF NOT EXISTS snoozed_until timestamptz;
+ALTER TABLE inbox_messages ADD COLUMN IF NOT EXISTS category_id text;
+CREATE INDEX IF NOT EXISTS inbox_messages_category_idx ON inbox_messages (category_id) WHERE category_id IS NOT NULL;
+
+-- Archiv-Ordner des Servers (beim Abgleich erkannt)
+ALTER TABLE extra_mailboxes ADD COLUMN IF NOT EXISTS imap_archive text;
+
+-- Kategorien (für alle Postfächer gleich), mit Farbe; Löschen nimmt die Kategorie von den Mails
+CREATE TABLE IF NOT EXISTS inbox_categories (
+	id text PRIMARY KEY,
+	name text NOT NULL,
+	color text NOT NULL,
+	position integer NOT NULL DEFAULT 0,
+	CONSTRAINT inbox_categories_name_check CHECK (char_length(name) BETWEEN 1 AND 40),
+	CONSTRAINT inbox_categories_color_check CHECK (color ~ '^#[0-9a-f]{6}$')
+);
+INSERT INTO inbox_categories (id, name, color, position) VALUES
+	('in-progress', 'In Bearbeitung', '#3b82f6', 1),
+	('waiting', 'Wartet auf Antwort', '#eab308', 2),
+	('done', 'Erledigt', '#22c55e', 3)
+ON CONFLICT (id) DO NOTHING;
+
+-- Entwürfe je Person (Formularstand als JSON, ohne neu hochgeladene Anhänge)
+CREATE TABLE IF NOT EXISTS message_drafts (
+	id text PRIMARY KEY,
+	user_id text NOT NULL,
+	subject text NOT NULL DEFAULT '',
+	data jsonb NOT NULL,
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS message_drafts_user_idx ON message_drafts (user_id, updated_at DESC);

@@ -1,15 +1,24 @@
 <script lang="ts">
+	import AlarmClock from '@lucide/svelte/icons/alarm-clock';
+	import Archive from '@lucide/svelte/icons/archive';
+	import ArrowUpDown from '@lucide/svelte/icons/arrow-up-down';
 	import Ellipsis from '@lucide/svelte/icons/ellipsis';
+	import FileText from '@lucide/svelte/icons/file-text';
 	import Folder from '@lucide/svelte/icons/folder';
 	import FolderInput from '@lucide/svelte/icons/folder-input';
 	import FolderOpen from '@lucide/svelte/icons/folder-open';
 	import FolderPlus from '@lucide/svelte/icons/folder-plus';
+	import Globe from '@lucide/svelte/icons/globe';
+	import History from '@lucide/svelte/icons/history';
+	import Inbox from '@lucide/svelte/icons/inbox';
 	import Info from '@lucide/svelte/icons/info';
 	import Keyboard from '@lucide/svelte/icons/keyboard';
+	import Layers from '@lucide/svelte/icons/layers';
 	import Mail from '@lucide/svelte/icons/mail';
 	import MailOpen from '@lucide/svelte/icons/mail-open';
 	import Paperclip from '@lucide/svelte/icons/paperclip';
 	import Pencil from '@lucide/svelte/icons/pencil';
+	import Plus from '@lucide/svelte/icons/plus';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 	import Reply from '@lucide/svelte/icons/reply';
 	import Search from '@lucide/svelte/icons/search';
@@ -18,8 +27,11 @@
 	import ShieldAlert from '@lucide/svelte/icons/shield-alert';
 	import ShieldCheck from '@lucide/svelte/icons/shield-check';
 	import SquarePen from '@lucide/svelte/icons/square-pen';
+	import Star from '@lucide/svelte/icons/star';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import Undo2 from '@lucide/svelte/icons/undo-2';
+	import User from '@lucide/svelte/icons/user';
+	import Users from '@lucide/svelte/icons/users';
 	import X from '@lucide/svelte/icons/x';
 	import { type Component, onMount, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -48,6 +60,7 @@
 	import { cn } from '$lib/utils';
 	import { descendantIds, folderDepth, folderPath } from '../folders';
 	import {
+		ALL_MAILBOXES,
 		type BulkAction,
 		type InboxFolder,
 		type InboxListResponse,
@@ -58,11 +71,13 @@
 		type MailboxSentItem,
 		type MailboxSentResponse,
 		MESSAGE_STATUS_LABELS,
+		type MessageDraft,
 		type MessageStatus,
 		type MoveMailsResult,
 		type PollResult,
 		type SpamMarkResult
 	} from '../schemas';
+	import CategoriesDialog from './CategoriesDialog.svelte';
 	import ComposePage from './ComposePage.svelte';
 	import FolderDetailsDialog from './FolderDetailsDialog.svelte';
 	import FolderDialog from './FolderDialog.svelte';
@@ -86,7 +101,9 @@
 		inbox: 'Posteingang',
 		sent: 'Gesendet',
 		spam: 'Spam',
-		trash: 'Papierkorb'
+		trash: 'Papierkorb',
+		archive: 'Archiv',
+		drafts: 'Entwürfe'
 	};
 	const statusVariant = (s: MessageStatus) =>
 		s === 'done'
@@ -104,9 +121,16 @@
 
 	let boxes = $state<MailboxesResponse | null>(null);
 	let boxesError = $state('');
+	/** Postfach-Schlüssel oder `all` = alle Posteingänge */
 	let mailbox = $state<string | null>(null);
-	/** `inbox`, `sent`, `spam`, `trash` oder Ordner-ID */
+	/** Zuletzt gewähltes einzelnes Postfach (Ordner, Gesendet, „Posteingang“ in der Seitenleiste) */
+	let lastBox = $state<string | null>(null);
+	/** `inbox`, `sent`, `spam`, `trash`, `archive`, `drafts` oder Ordner-ID */
 	let view = $state('inbox');
+	/** Nur Mails dieser Kategorie */
+	let category = $state<string | null>(null);
+	let sort = $state<'desc' | 'asc'>('desc');
+	let drafts = $state<MessageDraft[]>([]);
 	let filter = $state<'all' | 'unread'>('all');
 	let searchText = $state('');
 	let query = $state('');
@@ -201,8 +225,26 @@
 		currentFolder ? currentFolder.unread : view === 'inbox' ? (current?.inboxUnread ?? 0) : 0
 	);
 	const path = $derived(current && currentFolder ? folderPath(current.folders, view) : []);
-	const viewLabel = $derived(currentFolder?.name ?? SYSTEM_LABELS[view] ?? 'Posteingang');
+	const categories = $derived(boxes?.categories ?? []);
+	const currentCategory = $derived(categories.find((c) => c.id === category) ?? null);
+	const viewLabel = $derived(
+		currentCategory?.name ??
+			currentFolder?.name ??
+			(mailbox === ALL_MAILBOXES && view === 'inbox'
+				? 'Alle Posteingänge'
+				: (SYSTEM_LABELS[view] ?? 'Posteingang'))
+	);
+	/** Das einzelne Postfach der Seitenleiste (bei „Alle Posteingänge“ das zuletzt gewählte) */
+	const sideBox = $derived(
+		boxes?.mailboxes.find((b) => b.key === (mailbox === ALL_MAILBOXES ? lastBox : mailbox)) ?? null
+	);
+	const allUnread = $derived(
+		(boxes?.mailboxes ?? [])
+			.filter((b) => b.kind !== 'unassigned')
+			.reduce((n, b) => n + b.inboxUnread, 0)
+	);
 	const showSent = $derived(view === 'sent');
+	const showDrafts = $derived(view === 'drafts');
 	const isFolderView = $derived(view === 'inbox' || currentFolder !== null);
 	/** Einsortieren: nicht in „Nicht zugeordnet“, Spam, Papierkorb, Gesendet */
 	const canSort = $derived(!!current && current.kind !== 'unassigned' && isFolderView);
@@ -222,10 +264,17 @@
 			const first = untrack(() => mailbox) === null;
 			const params = new URLSearchParams(location.search);
 			const wanted = untrack(() => mailbox) ?? params.get('mailbox');
-			const next = wanted && keys.includes(wanted) ? wanted : (keys[0] ?? null);
+			const next =
+				wanted === ALL_MAILBOXES || (wanted && keys.includes(wanted)) ? wanted : (keys[0] ?? null);
+			if (next && next !== ALL_MAILBOXES) lastBox = next;
+			else if (!untrack(() => lastBox)) {
+				lastBox = res.mailboxes.find((b) => b.kind !== 'unassigned')?.key ?? keys[0] ?? null;
+			}
 			if (first) {
 				const v = params.get('folder');
 				if (isView(v)) view = v;
+				const c = params.get('category');
+				if (isView(c)) category = c;
 				const m = params.get('mail');
 				if (m && isView(m) && untrack(() => wide)) reading = m;
 			}
@@ -250,7 +299,10 @@
 		f: 'all' | 'unread',
 		q: string,
 		at: number,
-		silent = false
+		silent = false,
+		cat: string | null = null,
+		order: 'desc' | 'asc' = 'desc',
+		sentBox: string | null = null
 	): Promise<void> {
 		if (inFlight) return;
 		inFlight = true;
@@ -259,20 +311,30 @@
 			const params = new URLSearchParams({
 				mailbox: key,
 				limit: String(PAGE_SIZE),
-				offset: String(at)
+				offset: String(at),
+				sort: order
 			});
 			if (q) params.set('search', q);
-			if (v === 'sent') {
+			if (v === 'drafts') {
+				drafts = await apiFetch<MessageDraft[]>(`${BASE}/drafts`);
+				items = [];
+				sentItems = [];
+				total = drafts.length;
+			} else if (v === 'sent') {
+				// „Gesendet“ gibt es je Postfach (bei „Alle Posteingänge“ das zuletzt gewählte)
+				if (key === ALL_MAILBOXES) params.set('mailbox', sentBox ?? '');
+				params.delete('sort');
 				const res = await apiFetch<MailboxSentResponse>(`${BASE}/mailboxes/sent?${params}`);
 				sentItems = res.items;
 				items = [];
 				total = res.total;
 			} else {
-				if (v === 'spam' || v === 'trash') params.set('filter', v);
+				if (v === 'spam' || v === 'trash' || v === 'archive') params.set('filter', v);
 				else {
 					params.set('filter', f);
 					params.set('folder', v);
 				}
+				if (cat) params.set('category', cat);
 				const res = await apiFetch<InboxListResponse>(`${BASE}/inbox?${params}`);
 				items = res.items;
 				sentItems = [];
@@ -303,20 +365,25 @@
 		const f = filter;
 		const q = query;
 		const at = offset;
+		const cat = category;
+		const order = sort;
 		if (!key) return;
 		untrack(() => {
 			const url = new URL(location.href);
 			const folderParam = v === 'inbox' ? null : v;
 			if (
 				url.searchParams.get('mailbox') !== key ||
-				url.searchParams.get('folder') !== folderParam
+				url.searchParams.get('folder') !== folderParam ||
+				url.searchParams.get('category') !== cat
 			) {
 				url.searchParams.set('mailbox', key);
 				if (folderParam) url.searchParams.set('folder', folderParam);
 				else url.searchParams.delete('folder');
+				if (cat) url.searchParams.set('category', cat);
+				else url.searchParams.delete('category');
 				replaceState(url, page.state);
 			}
-			void loadList(key, v, f, q, at);
+			void loadList(key, v, f, q, at, false, cat, order, lastBox);
 		});
 	});
 
@@ -353,19 +420,52 @@
 				untrack(() => filter),
 				untrack(() => query),
 				untrack(() => offset),
-				true
+				true,
+				untrack(() => category),
+				untrack(() => sort),
+				untrack(() => lastBox)
 			);
 		}
 	}
 
 	function select(key: string, v: string) {
 		treeOpen = false;
-		if (key === mailbox && v === view) return;
+		if (key === mailbox && v === view && !category) return;
+		if (key !== ALL_MAILBOXES) lastBox = key;
 		mailbox = key;
 		view = v;
+		category = null;
 		offset = 0;
 		selected = [];
-		if (v === 'spam' || v === 'trash' || v === 'sent') filter = 'all';
+		if (v !== 'inbox' && !current?.folders.some((f) => f.id === v)) filter = 'all';
+	}
+	/** Nur Mails einer Kategorie (im gewählten Postfach bzw. allen Posteingängen) */
+	function selectCategory(id: string) {
+		treeOpen = false;
+		category = category === id ? null : id;
+		view = 'inbox';
+		offset = 0;
+		selected = [];
+	}
+	let categoriesOpen = $state(false);
+	async function deleteDraft(id: string) {
+		try {
+			await apiFetch(`${BASE}/drafts/${id}`, { method: 'DELETE' });
+			toast.success('Entwurf gelöscht');
+		} catch (e) {
+			toast.error(errorText(e, 'Löschen nicht möglich.'));
+		}
+		await refresh();
+	}
+	/** Ansicht der Seitenleiste (Entwürfe, Gesendet, Archiv, Spam, Papierkorb) im gewählten Postfach bzw. allen */
+	function openView(v: string) {
+		treeOpen = false;
+		category = null;
+		filter = 'all';
+		offset = 0;
+		selected = [];
+		view = v;
+		if (!mailbox) mailbox = lastBox;
 	}
 
 	async function pollNow() {
@@ -879,50 +979,228 @@
 	{/if}
 {/snippet}
 
-{#snippet sideButton(Icon: typeof Mail, text: string, run: () => void, spinning = false)}
+{#snippet navItem(Icon: typeof Mail, text: string, active: boolean, run: () => void, count = 0)}
 	<button
 		type="button"
-		class="focus-ring flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground disabled:opacity-60"
+		class={cn(
+			'focus-ring flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-sm',
+			active ? 'bg-muted font-medium' : 'text-foreground/80 hover:bg-muted/60'
+		)}
+		aria-current={active ? 'true' : undefined}
 		onclick={run}
-		disabled={spinning}
 	>
-		<Icon class={cn('size-4 shrink-0', spinning && 'animate-spin')} aria-hidden="true" />
-		<span class="truncate">{text}</span>
+		<Icon class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+		<span class="flex-1 truncate">{text}</span>
+		{#if count}
+			<span class="text-xs text-muted-foreground tabular-nums">{count}</span>
+		{/if}
 	</button>
 {/snippet}
 
 <div class="flex h-full min-h-0">
 	<!-- Linke Spalte: neue Nachricht, Postfächer und Ordner, Werkzeuge -->
-	<aside class="hidden w-64 shrink-0 flex-col border-r lg:flex" aria-label="Postfächer und Ordner">
+	<aside class="hidden w-60 shrink-0 flex-col border-r lg:flex" aria-label="Postfächer und Ordner">
 		<div class="p-3">
-			<Button class="w-full" href={`${BASE}/new`} onclick={newMail}>
-				<SquarePen class="size-4" /> Neue Nachricht
+			<Button
+				class="w-full bg-foreground text-background hover:bg-foreground/90"
+				href={`${BASE}/new`}
+				onclick={newMail}
+			>
+				<SquarePen class="size-4" /> Neue Mail
 			</Button>
 		</div>
-		<div class="min-h-0 flex-1 overflow-y-auto px-2 pb-3">{@render tree(!isCoarse)}</div>
-		<div class="space-y-0.5 border-t p-2">
-			<a
+		<div class="min-h-0 flex-1 space-y-5 overflow-y-auto px-3 pb-3">
+			<nav class="space-y-0.5" aria-label="Ansichten">
+				{@render navItem(
+					Layers,
+					'Alle Posteingänge',
+					mailbox === ALL_MAILBOXES && view === 'inbox' && !category,
+					() => select(ALL_MAILBOXES, 'inbox'),
+					allUnread
+				)}
+				{@render navItem(
+					Inbox,
+					'Posteingang',
+					mailbox !== ALL_MAILBOXES && view === 'inbox' && !category,
+					() => sideBox && select(sideBox.key, 'inbox'),
+					sideBox?.inboxUnread ?? 0
+				)}
+				{@render navItem(
+					FileText,
+					'Entwürfe',
+					view === 'drafts',
+					() => openView('drafts'),
+					boxes?.drafts ?? 0
+				)}
+				{@render navItem(Send, 'Gesendet', view === 'sent', () => openView('sent'))}
+				{@render navItem(Archive, 'Archiv', view === 'archive', () => openView('archive'))}
+				{@render navItem(ShieldAlert, 'Spam', view === 'spam', () => openView('spam'))}
+				{@render navItem(Trash2, 'Papierkorb', view === 'trash', () => openView('trash'))}
+			</nav>
+
+			{#if boxes && boxes.mailboxes.length > 1}
+				<section class="space-y-0.5" aria-labelledby="side-boxes">
+					<h2 id="side-boxes" class="px-2 pb-1 text-xs font-medium text-muted-foreground"
+						>Postfächer</h2
+					>
+					{#each boxes.mailboxes as b (b.key)}
+						{@const active = b.key === mailbox}
+						<button
+							type="button"
+							class={cn(
+								'focus-ring flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm',
+								active ? 'bg-muted font-medium' : 'text-foreground/80 hover:bg-muted/60'
+							)}
+							aria-current={active ? 'true' : undefined}
+							title={b.address || b.name}
+							onclick={() => select(b.key, 'inbox')}
+						>
+							{#if active}
+								<span class="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true"></span>
+							{:else if b.kind === 'personal'}
+								<User class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+							{:else}
+								<Users class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+							{/if}
+							<span class="min-w-0 flex-1 truncate">{b.address || b.name}</span>
+							{#if b.inboxUnread}
+								<span class="text-xs text-muted-foreground tabular-nums">{b.inboxUnread}</span>
+							{/if}
+						</button>
+					{/each}
+				</section>
+			{/if}
+
+			{#if sideBox && sideBox.kind !== 'unassigned'}
+				<section class="space-y-0.5" aria-labelledby="side-folders">
+					<div class="flex items-center justify-between px-2 pb-1">
+						<h2 id="side-folders" class="text-xs font-medium text-muted-foreground"
+							>Eigene Ordner</h2
+						>
+						<button
+							type="button"
+							class="focus-ring rounded p-0.5 text-muted-foreground hover:text-foreground"
+							aria-label="Ordner anlegen"
+							title="Ordner anlegen"
+							onclick={() => sideBox && onFolderAction('create', sideBox, null)}
+						>
+							<Plus class="size-4" />
+						</button>
+					</div>
+					{#if boxes}
+						<MailboxTree
+							mailboxes={boxes.mailboxes}
+							mailbox={sideBox.key}
+							view={mailbox === sideBox.key ? view : ''}
+							dnd={!isCoarse}
+							flat
+							onselect={select}
+							onfolderaction={onFolderAction}
+							onmovemails={(key, ids, folderId) => void moveMails(key, ids, folderId)}
+							onmovefolder={(key, id, parentId) => void moveFolder(key, id, parentId)}
+						/>
+					{/if}
+					{#if !sideBox.folders.length}
+						<p class="px-2 text-xs text-muted-foreground">Noch keine Ordner.</p>
+					{/if}
+				</section>
+			{/if}
+
+			{#if categories.length || boxes?.canEditCategories}
+				<section class="space-y-0.5" aria-labelledby="side-categories">
+					<div class="flex items-center justify-between px-2 pb-1">
+						<h2 id="side-categories" class="text-xs font-medium text-muted-foreground"
+							>Kategorien</h2
+						>
+						{#if boxes?.canEditCategories}
+							<button
+								type="button"
+								class="focus-ring rounded p-0.5 text-muted-foreground hover:text-foreground"
+								aria-label="Kategorien bearbeiten"
+								title="Kategorien bearbeiten"
+								onclick={() => (categoriesOpen = true)}
+							>
+								<Pencil class="size-3.5" />
+							</button>
+						{/if}
+					</div>
+					{#each categories as c (c.id)}
+						{@const active = category === c.id}
+						<button
+							type="button"
+							class={cn(
+								'focus-ring flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-sm',
+								active ? 'bg-muted font-medium' : 'text-foreground/80 hover:bg-muted/60'
+							)}
+							aria-current={active ? 'true' : undefined}
+							onclick={() => selectCategory(c.id)}
+						>
+							<span
+								class="size-2 shrink-0 rounded-full"
+								style:background-color={c.color}
+								aria-hidden="true"
+							></span>
+							<span class="truncate">{c.name}</span>
+						</button>
+					{/each}
+				</section>
+			{/if}
+		</div>
+		<div class="flex items-center gap-0.5 border-t p-2">
+			<Button
+				variant="ghost"
+				size="icon-sm"
 				href={`${BASE}/sent`}
-				class="focus-ring flex h-8 items-center gap-2 rounded-md px-2 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+				title="Alle gesendeten Nachrichten"
+				aria-label="Alle gesendeten Nachrichten"
 			>
-				<Send class="size-4 shrink-0" aria-hidden="true" /> Alle gesendeten Nachrichten
-			</a>
+				<History class="size-4" />
+			</Button>
 			{#if boxes?.canManage && boxes.enabled}
-				{@render sideButton(RefreshCw, polling ? 'Ruft ab …' : 'Jetzt abrufen', pollNow, polling)}
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					title={polling ? 'Ruft ab …' : 'Jetzt abrufen'}
+					aria-label="Jetzt abrufen"
+					onclick={pollNow}
+					disabled={polling}
+				>
+					<RefreshCw class={cn('size-4', polling && 'animate-spin')} />
+				</Button>
 			{/if}
 			{#if boxes?.canManage}
-				{@render sideButton(ShieldAlert, 'Spam-Schutz', () => (spamRulesOpen = true))}
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					title="Spam-Schutz"
+					aria-label="Spam-Schutz"
+					onclick={() => (spamRulesOpen = true)}
+				>
+					<ShieldCheck class="size-4" />
+				</Button>
 			{/if}
 			{#if canMailboxes}
-				<a
+				<Button
+					variant="ghost"
+					size="icon-sm"
 					href={`${BASE}/admin`}
-					class="focus-ring flex h-8 items-center gap-2 rounded-md px-2 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+					title="Postfächer verwalten"
+					aria-label="Postfächer verwalten"
 				>
-					<Settings class="size-4 shrink-0" aria-hidden="true" /> Postfächer verwalten
-				</a>
+					<Settings class="size-4" />
+				</Button>
 			{/if}
 			{#if !isCoarse}
-				{@render sideButton(Keyboard, 'Tastenkürzel', () => (keysOpen = true))}
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					class="ml-auto"
+					title="Tastenkürzel (?)"
+					aria-label="Tastenkürzel"
+					onclick={() => (keysOpen = true)}
+				>
+					<Keyboard class="size-4" />
+				</Button>
 			{/if}
 		</div>
 	</aside>
@@ -980,10 +1258,27 @@
 						{/if}
 					</div>
 				</div>
-				{#if unreadHere}
+				{#if unreadHere && !category}
 					<span class="mt-6 shrink-0 text-xs text-muted-foreground tabular-nums">
 						{unreadHere} ungelesen
 					</span>
+				{/if}
+				{#if !showDrafts && !showSent}
+					<Button
+						variant="ghost"
+						size="icon-sm"
+						class="mt-5"
+						title={sort === 'desc' ? 'Neueste zuerst' : 'Älteste zuerst'}
+						aria-label={sort === 'desc'
+							? 'Sortierung: neueste zuerst'
+							: 'Sortierung: älteste zuerst'}
+						onclick={() => {
+							sort = sort === 'desc' ? 'asc' : 'desc';
+							offset = 0;
+						}}
+					>
+						<ArrowUpDown class="size-4" />
+					</Button>
 				{/if}
 				<!-- schmal: Ordner wählen und neue Nachricht -->
 				<Button
@@ -1193,7 +1488,47 @@
 						</div>
 					{/if}
 				{/snippet}
-				{#if showSent}
+				{#if showDrafts}
+					{#if !drafts.length}
+						<p class="px-4 py-10 text-center text-sm text-muted-foreground">Keine Entwürfe.</p>
+					{:else}
+						<ul class="space-y-0.5" aria-label="Entwürfe">
+							{#each drafts as d (d.id)}
+								<li
+									class="group relative flex items-start gap-3 rounded-lg px-3 py-2.5 hover:bg-muted/60"
+								>
+									<button
+										type="button"
+										class="focus-ring min-w-0 flex-1 rounded text-left"
+										onclick={() => compose(`draft=${d.id}`)}
+									>
+										<span class="flex items-center gap-2">
+											<span class="min-w-0 flex-1 truncate text-sm font-medium">
+												{d.subject || '(kein Betreff)'}
+											</span>
+											<time
+												class="shrink-0 font-mono text-xs text-muted-foreground"
+												datetime={d.updatedAt}
+											>
+												{formatShortDate(d.updatedAt)}
+											</time>
+										</span>
+										<span class="block truncate text-xs text-destructive">Entwurf</span>
+									</button>
+									<Button
+										variant="ghost"
+										size="icon-sm"
+										class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+										aria-label={`Entwurf „${d.subject || 'ohne Betreff'}“ löschen`}
+										onclick={() => deleteDraft(d.id)}
+									>
+										<Trash2 class="size-4" />
+									</Button>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				{:else if showSent}
 					<DataTable
 						mobile="cards"
 						caption={current ? `Gesendet von ${current.name}` : 'Gesendet'}
@@ -1343,9 +1678,15 @@
 																>
 																	{sender}
 																</span>
+																{#if m.starred}
+																	<Star
+																		class="size-3.5 shrink-0 fill-amber-400 text-amber-400"
+																		aria-label="Markiert"
+																	/>
+																{/if}
 																<time
 																	class={cn(
-																		'shrink-0 text-xs tabular-nums group-hover:invisible',
+																		'shrink-0 font-mono text-xs tabular-nums group-hover:invisible',
 																		m.read ? 'text-muted-foreground' : 'font-medium text-foreground'
 																	)}
 																	datetime={m.receivedAt}
@@ -1393,6 +1734,31 @@
 																		<Folder class="size-3" aria-hidden="true" />
 																		{folderName(current, m.folderId)}
 																	</span>
+																{/if}
+																{#if m.external}
+																	<span
+																		class="inline-flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 py-px text-[0.6875rem] font-medium text-amber-600 dark:text-amber-400"
+																	>
+																		<Globe class="size-3" aria-hidden="true" /> Extern
+																	</span>
+																{/if}
+																{#if m.categoryId && categories.some((c) => c.id === m.categoryId)}
+																	{@const cat = categories.find((c) => c.id === m.categoryId)!}
+																	<span
+																		class="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-px text-[0.6875rem] font-medium"
+																		style:background-color={`${cat.color}26`}
+																		style:color={cat.color}
+																	>
+																		<span
+																			class="size-1.5 rounded-full"
+																			style:background-color={cat.color}
+																			aria-hidden="true"
+																		></span>
+																		{cat.name}
+																	</span>
+																{/if}
+																{#if m.snoozedUntil}
+																	<AlarmClock class="size-3 shrink-0" aria-label="Wiedervorlage" />
 																{/if}
 																<span class="truncate">{m.snippet}</span>
 															</span>
@@ -1519,7 +1885,7 @@
 			aria-label={composeQuery !== null ? 'Nachricht schreiben' : 'Nachricht lesen'}
 		>
 			{#if composeQuery !== null}
-				<div class="mx-auto max-w-3xl px-6 py-6">
+				<div class="flex h-full flex-col p-4">
 					{#key composeQuery}
 						<ComposePage
 							query={composeQuery}
@@ -1536,6 +1902,7 @@
 				<InboxMessagePage
 					id={reading}
 					embedded
+					{categories}
 					onleave={() => {
 						closePane();
 						void refresh();
@@ -1596,6 +1963,7 @@
 	onconfirm={deleteFolder}
 />
 <SpamRulesDialog bind:open={spamRulesOpen} />
+<CategoriesDialog bind:open={categoriesOpen} {categories} onsaved={() => void refresh()} />
 
 <svelte:window onkeydown={onKeydown} />
 

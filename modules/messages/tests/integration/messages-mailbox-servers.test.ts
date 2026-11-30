@@ -309,6 +309,7 @@ beforeAll(async () => {
 		['Junk', '\\Junk'],
 		['Trash', '\\Trash'],
 		['Sent', '\\Sent'],
+		['Archive', '\\Archive'],
 		['Drafts', '\\Drafts']
 	]);
 	mail(srv, 'INBOX', 'Anmeldung Herbstlager');
@@ -506,6 +507,114 @@ describe('App → Server', () => {
 		srv.fail = false;
 		expect(subjects(await list(lager.key))).toContain('Packliste');
 		expect(whereIs(srv, 'Packliste')).toBe('INBOX');
+	});
+});
+
+describe('Mailprogramm-Funktionen', () => {
+	it('Archiv (auch auf dem Server), Stern, Wiedervorlage, Kategorie, Extern, alle Posteingänge', async () => {
+		const id = await idOf(lager.key, 'Packliste');
+		// Archivieren: aus dem Posteingang, in „Archiv“, auf dem Server in den Archiv-Ordner
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'archive' } }),
+			201
+		);
+		expect(subjects(await list(lager.key))).not.toContain('Packliste');
+		expect(subjects(await list(lager.key, 'inbox', 'archive'))).toEqual(['Packliste']);
+		expect(whereIs(srv, 'Packliste')).toBe('Archive');
+		await poll(); // der Abgleich lässt sie im Archiv
+		expect(subjects(await list(lager.key, 'inbox', 'archive'))).toEqual(['Packliste']);
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'unarchive' } }),
+			201
+		);
+		expect(whereIs(srv, 'Packliste')).toBe('INBOX');
+		// Stern
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'star' } }),
+			201
+		);
+		let item = (await list(lager.key)).find((i) => i.id === id)!;
+		expect(item.starred).toBe(true);
+		expect(item.external).toBe(true); // extern.example ist keine eigene Domain
+		// Wiedervorlage: weg aus dem Posteingang; Zeitpunkt in der Vergangenheit → 422
+		const later = new Date(Date.now() + 3600_000).toISOString();
+		await data(
+			await M('rita', '/inbox/snooze', { method: 'POST', json: { ids: [id], until: later } }),
+			201
+		);
+		expect(subjects(await list(lager.key))).not.toContain('Packliste');
+		const past = await M('rita', '/inbox/snooze', {
+			method: 'POST',
+			json: { ids: [id], until: '2020-01-01T00:00:00Z' }
+		});
+		expect(past.status).toBe(422);
+		await data(
+			await M('rita', '/inbox/snooze', { method: 'POST', json: { ids: [id], until: null } }),
+			201
+		);
+		expect(subjects(await list(lager.key))).toContain('Packliste');
+		// Kategorie setzen und danach filtern
+		const b = await data<MailboxesResponse>(await M('rita', '/mailboxes'));
+		expect(b.categories.map((c) => c.name)).toEqual([
+			'In Bearbeitung',
+			'Wartet auf Antwort',
+			'Erledigt'
+		]);
+		await data(
+			await M('rita', '/inbox/category', {
+				method: 'POST',
+				json: { ids: [id], categoryId: 'waiting' }
+			}),
+			201
+		);
+		const waiting = await data<InboxListResponse>(
+			await M('rita', `/inbox?mailbox=${encodeURIComponent(lager.key)}&category=waiting`)
+		);
+		expect(waiting.items.map((i) => i.id)).toEqual([id]);
+		// Alle Posteingänge
+		const all = await data<InboxListResponse>(await M('rita', '/inbox?mailbox=all'));
+		expect(all.items.some((i) => i.id === id)).toBe(true);
+		// Kategorien ändern nur mit messages.inbox.manage; entfernte verschwinden von den Mails
+		expect(
+			(await M('rita', '/categories', { method: 'PUT', json: { categories: [] } })).status
+		).toBe(403);
+		await data(
+			await M('admin', '/categories', {
+				method: 'PUT',
+				json: { categories: [{ id: 'done', name: 'Erledigt', color: '#22c55e' }] }
+			})
+		);
+		item = (await list(lager.key)).find((i) => i.id === id)!;
+		expect(item.categoryId).toBeNull();
+		// Kontaktspalte
+		const sender = await data<{ address: string; recent: InboxSummary[] }>(
+			await M('rita', `/inbox/${id}/sender`)
+		);
+		expect(sender.address).toBe('petra@extern.example');
+		expect(sender.recent.length).toBeGreaterThan(0);
+	});
+
+	it('Entwürfe: speichern, laden, nur eigene, löschen', async () => {
+		const d = await data<{ id: string }>(
+			await M('rita', '/drafts', {
+				method: 'POST',
+				json: { subject: 'Halb fertig', data: { subject: 'Halb fertig', bodyHtml: '<p>Hallo</p>' } }
+			}),
+			201
+		);
+		await data(
+			await M('rita', `/drafts/${d.id}`, {
+				method: 'PUT',
+				json: { subject: 'Fast fertig', data: { subject: 'Fast fertig' } }
+			})
+		);
+		expect((await data<{ subject: string }>(await M('rita', `/drafts/${d.id}`))).subject).toBe(
+			'Fast fertig'
+		);
+		expect((await data<MailboxesResponse>(await M('rita', '/mailboxes'))).drafts).toBe(1);
+		expect((await M('fred', `/drafts/${d.id}`)).status).toBe(404);
+		await data(await M('rita', `/drafts/${d.id}`, { method: 'DELETE' }));
+		expect(await data<unknown[]>(await M('rita', '/drafts'))).toEqual([]);
 	});
 });
 

@@ -25,6 +25,7 @@ Einzelversand je Empfänger im Hintergrund, Verlauf mit Status je Empfänger, **
 | `inbox.service.ts` | Postfächer mit Ungelesen-Zähler, Liste, Detail (cid-Bilder als `data:`), gelesen/Papierkorb, Zuordnen, Anhänge, `composePrefill` |
 | `inbox-notify.service.ts` | Benachrichtigungen `inbox-new`/`inbox-replied` über `core.notifications`, `notificationScopesFor`, Übernahme alter Einstellungen |
 | `extra-mailbox.service.ts` | Zusätzliche Postfächer und Weiterleitungen: Verzeichnis-Einträge (`extraDirectoryEntries`, `loadAliasRows`), `myExtraMailboxes(ctx)`, Verwaltung (CRUD, Adresskonflikt 409, Löschen → „Nicht zugeordnet“), Freigabe-Suche; eigene Mailserver (`imapMailboxes`, `saveImapState`, `smtpForSender`, `testMailboxServers`; neuer Server → Abgleich von vorn) |
+| `organize.service.ts` | Kategorien (`listCategories`, `saveCategories`) und Entwürfe je Person (`listDrafts`, `getDraft`, `saveDraft`, `deleteDraft`, `countDrafts`) |
 | `mailboxes-admin.endpoints.ts` | REST der Verwaltung `/admin/…` (Recht `messages.mailbox.manage`) |
 | `folders.ts` (rein), `folders.service.ts` | Ordner je Postfach: Baum/Pfad/Tiefe/Zyklus; Anlegen/Umbenennen/Verschieben/Löschen, `moveMails`, `bulkAction`, `mailboxStats` (Zähler je Ordner) |
 | `trial.service.ts`, `age-range.ts` (rein, Kopie `website/src/lib/age-range.ts`) | Probestunden-Formular der Website → Postfach der passenden Gruppe (siehe unten); Altersangaben lesen (`parseAgeRange`, `groupsForAge`) |
@@ -358,4 +359,33 @@ Zusatzpostfächer erweitern** (keine zweite Konten-Verwaltung); ohne Zugangsdate
 - **Offen**: keine Kopie gesendeter Mails im „Gesendet“-Ordner des IMAP-Servers (APPEND); kein IMAP IDLE (1 min bzw. beim Öffnen); nur Passwort-Anmeldung
   (kein OAuth); Gelesen-Status nur beim ersten Import vom Server, nie zurück; SMTP ohne Pool (neue Verbindung je Mail); eine dauerhaft kaputte Mail hält
   ihr Postfach auf (Status zeigt sie); Server-Ordner mit mehr als 3 Ebenen werden flach; Mehrinstanz-Betrieb (Sperre je Prozess); 3-Spalten-Ansicht und Schnellaktionen nicht per E2E geprüft.
+
+## Mailprogramm-Funktionen und Design nach Referenz (2026-11-30, v1.8.0, Migr. 0007)
+Nutzerwunsch: Design und Bedienung eng an einer Referenz-Mail-App (Screenshots), ohne deren Namen/Logo.
+- **Daten** (`inbox_messages`): `archived_at`, `starred`, `snoozed_until`, `category_id`; `inbox_categories(id, name, color #rrggbb, position)` mit
+  „In Bearbeitung“, „Wartet auf Antwort“, „Erledigt“; `message_drafts(id, user_id, subject, data jsonb, updated_at)`; `extra_mailboxes.imap_archive`.
+  Sichtbar im Posteingang (`VISIBLE` in `inbox.service.ts`): nicht gelöscht, kein Spam, nicht archiviert, keine laufende Wiedervorlage – gilt auch für
+  Ungelesen-Zähler. Nach der Wiedervorlage steht die Mail wieder oben (Sortierung nach `GREATEST(received_at, snoozed_until)`) und ist ungelesen.
+- **API** (`send`, sonst angegeben): GET `/inbox?mailbox=all|<key>&filter=…|archive&category=&sort=desc|asc` („Alle Posteingänge“ = alle eigenen ohne
+  „Nicht zugeordnet“; Archiv/Spam/Papierkorb/Kategorie postfachweit); POST `/inbox/bulk` zusätzlich `archive|unarchive|star|unstar`; POST
+  `/inbox/snooze` `{ ids, until|null }` (Vergangenheit → 422); POST `/inbox/category` `{ ids, categoryId|null }`; PUT `/categories` (Recht
+  `messages.inbox.manage`, ersetzt die Liste, entfernte verschwinden von den Mails); GET/POST `/drafts`, GET/PUT/DELETE `/drafts/:id` (nur eigene, sonst 404,
+  ≤ 100); GET `/inbox/:id/sender` (Kontaktspalte: Absender, „Extern“, letzte 5 Mails aus den eigenen Postfächern). `InboxSummary` mit `archived`,
+  `starred`, `snoozedUntil`, `categoryId`, `external` (Absender-Domain nicht unter den Postfach-Adressen, `messages.domain`, Stamm-Domain);
+  `MailboxesResponse` mit `categories`, `canEditCategories`, `drafts`.
+- **IMAP**: `\Archive` des Servers = Archiv der App (Archivieren/Zurückholen verschiebt dort, Abgleich setzt `archived_at`); Stern wird **nicht** als
+  `\Flagged` gespiegelt.
+- **Oberfläche**: linke Spalte flach – „Neue Mail“ (heller Knopf), Alle Posteingänge · Posteingang · Entwürfe · Gesendet · Archiv · Spam · Papierkorb (mit
+  Zählern), „Postfächer“ (Adresse, Punkt = gewählt), „Eigene Ordner“ (+, `MailboxTree` mit `flat`), „Kategorien“ (Stift → `CategoriesDialog`); Werkzeuge
+  als Symbole unten. Liste: Sortieren, Zeit in Monospace, Stern, Badges „Extern“ und Kategorie, Wiedervorlage-Symbol; Entwürfe als eigene Liste.
+  Lesebereich: Archivieren · Löschen · Als Spam markieren · Wiedervorlage (Später heute/Morgen früh/Nächste Woche) · Markieren · Antworten · „…“
+  (Ungelesen, Verschieben, Kategorie), Datum lang („Mo., 30. November 2026 um 15:16“), Kontaktspalte ab `2xl` (Mail, letzte Mails). Schreiben:
+  ein Kasten mit Zeilen Von / An (Chips + Eingabe, „Antwort an“) / Betreff, Editor über die volle Höhe, Leiste unten (Verwerfen, Anhängen, Vorschau,
+  Aussehen · „Entwurf gespeichert um …“, „Als Entwurf speichern“, Senden); Entwürfe speichern sich 3 s nach der letzten Änderung (ohne neu hochgeladene
+  Anhänge), `?draft=<id>` öffnet einen Entwurf, `?to=<adresse>` belegt „An“ vor; Senden/Verwerfen löscht den Entwurf.
+- **Datenschutz**: `onUserDeleted` löscht die Entwürfe; `subjectExport` enthält `drafts` (Betreff, Zeit).
+- **Tests**: `messages-mailbox-servers.test.ts` (Archiv inkl. IMAP, Stern, Wiedervorlage, Kategorien inkl. Recht, Extern, alle Posteingänge,
+  Kontaktspalte, Entwürfe nur eigene). E2E `messages.spec.ts` an das neue Formular angepasst (nicht gelaufen, Playwright lokal unter Windows defekt).
+- **Offen**: Termin/Anrufen in der Kontaktspalte (keine Daten), Vorschaubilder für Anhänge, Stern ↔ `\Flagged`, Entwurfs-Anhänge, Suche über alle
+  Postfächer im Volltext.
 

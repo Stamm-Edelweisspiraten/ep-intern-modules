@@ -85,3 +85,32 @@ export function initialsOf(name: string): string {
 		(parts[0]?.[0] ?? '?') + (parts.length > 1 ? (parts.at(-1)?.[0] ?? '') : '')
 	).toUpperCase();
 }
+
+/** Langes Datum im Kopf einer Mail: „Mo., 30. November 2026 um 15:16“ */
+export function formatLongDate(iso: string): string {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	const day = d.toLocaleDateString('de-DE', {
+		weekday: 'short',
+		day: 'numeric',
+		month: 'long',
+		year: 'numeric'
+	});
+	return `${day} um ${d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+/** Zeitpunkte für die Wiedervorlage */
+export function snoozeOptions(now = new Date()): { label: string; until: Date }[] {
+	const at = (days: number, hour: number) => {
+		const d = new Date(now);
+		d.setDate(d.getDate() + days);
+		d.setHours(hour, 0, 0, 0);
+		return d;
+	};
+	const monday = (8 - now.getDay()) % 7 || 7;
+	return [
+		{ label: 'Später heute (in 3 Stunden)', until: new Date(now.getTime() + 3 * 3600_000) },
+		{ label: 'Morgen früh (8 Uhr)', until: at(1, 8) },
+		{ label: 'Nächste Woche (Montag, 8 Uhr)', until: at(monday, 8) }
+	];
+}

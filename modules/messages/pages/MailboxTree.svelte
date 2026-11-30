@@ -40,6 +40,7 @@
 		mailbox,
 		view,
 		dnd = true,
+		flat = false,
 		onselect,
 		onfolderaction,
 		onmovemails,
@@ -51,6 +52,8 @@
 		view: string;
 		/** Drag & Drop erlauben (nicht auf Touch-Geräten) */
 		dnd?: boolean;
+		/** Nur die Ordner des gewählten Postfachs (Seitenleiste „Eigene Ordner“) */
+		flat?: boolean;
 		onselect: (mailbox: string, view: string) => void;
 		/** Ordner anlegen (`folder` = Elternordner oder `null`), umbenennen, verschieben, löschen */
 		onfolderaction: (action: FolderAction, box: MailboxInfo, folder: InboxFolder | null) => void;
@@ -361,7 +364,7 @@
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<div
 				class={rowClass(active, dropTarget === f.id)}
-				style:padding-left={`${node.depth * 1.1 + 0.25}rem`}
+				style:padding-left={flat ? `${node.depth * 0.9}rem` : `${node.depth * 1.1 + 0.25}rem`}
 				data-ctx-box={box.key}
 				data-ctx-folder={f.id}
 				ondragover={(e) =>
@@ -380,7 +383,7 @@
 						<ChevronRight class={cn('size-3.5 transition-transform', open && 'rotate-90')} />
 					</button>
 				{:else}
-					<span class="w-6 shrink-0" aria-hidden="true"></span>
+					<span class={flat ? 'w-1 shrink-0' : 'w-6 shrink-0'} aria-hidden="true"></span>
 				{/if}
 				<button
 					type="button"
@@ -415,123 +418,136 @@
 	<ContextMenu.Trigger oncontextmenu={onCtxMenu} onpointerdown={onCtxPointerDown}>
 		{#snippet child({ props })}
 			<nav {...props} aria-label="Postfächer und Ordner" class="[-webkit-touch-callout:none]">
-				<ul class="space-y-1">
-					{#each mailboxes as b, i (b.key)}
-						{@const Icon = KIND_ICONS[b.kind]}
-						{@const open = boxOpen(b.key)}
-						{@const headerKey = `box:${b.key}`}
-						<li class={cn(i > 0 && 'border-t pt-1')}>
-							<!-- svelte-ignore a11y_no_static_element_interactions -->
-							<div
-								class={rowClass(false, dropTarget === headerKey)}
-								data-ctx-box={b.key}
-								ondragover={(e) =>
-									onDragOver(e, b, null, headerKey, open ? null : `m:${b.key}`, true)}
-								ondragleave={(e) => onDragLeave(e, headerKey)}
-								ondrop={(e) => onDrop(e, b, null, true)}
-							>
-								<button
-									type="button"
-									class="focus-ring inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-									aria-label={open ? `${b.name} zuklappen` : `${b.name} aufklappen`}
-									aria-expanded={open}
-									onclick={() => setExpanded(`m:${b.key}`, !open)}
+				{#if flat}
+					{@const b = mailboxes.find((x) => x.key === mailbox)}
+					{#if b}
+						<ul class="space-y-0.5"
+							>{@render folderRows(b, trees.get(b.key) ?? [])}</ul
+						>
+					{/if}
+				{:else}
+					<ul class="space-y-1">
+						{#each mailboxes as b, i (b.key)}
+							{@const Icon = KIND_ICONS[b.kind]}
+							{@const open = boxOpen(b.key)}
+							{@const headerKey = `box:${b.key}`}
+							<li class={cn(i > 0 && 'border-t pt-1')}>
+								<!-- svelte-ignore a11y_no_static_element_interactions -->
+								<div
+									class={rowClass(false, dropTarget === headerKey)}
+									data-ctx-box={b.key}
+									ondragover={(e) =>
+										onDragOver(e, b, null, headerKey, open ? null : `m:${b.key}`, true)}
+									ondragleave={(e) => onDragLeave(e, headerKey)}
+									ondrop={(e) => onDrop(e, b, null, true)}
 								>
-									<ChevronRight class={cn('size-3.5 transition-transform', open && 'rotate-90')} />
-								</button>
-								<button
-									type="button"
-									class={cn(selectClass, 'items-start')}
-									onclick={() => selectBox(b)}
-								>
-									<Icon class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-									<span class="min-w-0 flex-1">
-										<span class="block truncate font-medium">{b.name}</span>
-										{#if b.address}
-											<span class="block truncate text-xs text-muted-foreground">{b.address}</span>
+									<button
+										type="button"
+										class="focus-ring inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+										aria-label={open ? `${b.name} zuklappen` : `${b.name} aufklappen`}
+										aria-expanded={open}
+										onclick={() => setExpanded(`m:${b.key}`, !open)}
+									>
+										<ChevronRight
+											class={cn('size-3.5 transition-transform', open && 'rotate-90')}
+										/>
+									</button>
+									<button
+										type="button"
+										class={cn(selectClass, 'items-start')}
+										onclick={() => selectBox(b)}
+									>
+										<Icon class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+										<span class="min-w-0 flex-1">
+											<span class="block truncate font-medium">{b.name}</span>
+											{#if b.address}
+												<span class="block truncate text-xs text-muted-foreground"
+													>{b.address}</span
+												>
+											{/if}
+										</span>
+										{#if !open}
+											<CountBadge count={b.unread} variant="info" class="mt-0.5" />
 										{/if}
-									</span>
-									{#if !open}
-										<CountBadge count={b.unread} variant="info" class="mt-0.5" />
-									{/if}
-								</button>
-							</div>
-							{#if open}
-								<ul class="mt-0.5 space-y-0.5">
-									<li>
-										<!-- svelte-ignore a11y_no_static_element_interactions -->
-										<div
-											class={rowClass(
-												mailbox === b.key && view === 'inbox',
-												dropTarget === `inbox:${b.key}`
-											)}
-											style:padding-left="1.35rem"
-											data-ctx-box={b.key}
-											ondragover={(e) => onDragOver(e, b, null, `inbox:${b.key}`, null)}
-											ondragleave={(e) => onDragLeave(e, `inbox:${b.key}`)}
-											ondrop={(e) => onDrop(e, b, null)}
-										>
-											<span class="w-6 shrink-0" aria-hidden="true"></span>
-											<button
-												type="button"
-												class={selectClass}
-												aria-current={mailbox === b.key && view === 'inbox' ? 'true' : undefined}
-												onclick={() => onselect(b.key, 'inbox')}
+									</button>
+								</div>
+								{#if open}
+									<ul class="mt-0.5 space-y-0.5">
+										<li>
+											<!-- svelte-ignore a11y_no_static_element_interactions -->
+											<div
+												class={rowClass(
+													mailbox === b.key && view === 'inbox',
+													dropTarget === `inbox:${b.key}`
+												)}
+												style:padding-left="1.35rem"
+												data-ctx-box={b.key}
+												ondragover={(e) => onDragOver(e, b, null, `inbox:${b.key}`, null)}
+												ondragleave={(e) => onDragLeave(e, `inbox:${b.key}`)}
+												ondrop={(e) => onDrop(e, b, null)}
 											>
-												<Inbox class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-												<span class="flex-1">Posteingang</span>
-												<CountBadge count={b.inboxUnread} variant="info" />
-											</button>
-										</div>
-									</li>
-									{@render folderRows(b, trees.get(b.key) ?? [])}
-									{#each SYSTEM_VIEWS.filter(
-										(s) => s.view !== 'sent' || b.kind !== 'unassigned'
-									) as s (s.view)}
-										{@const SysIcon = s.icon}
-										{@const active = mailbox === b.key && view === s.view}
-										<li>
-											<div class={rowClass(active, false)} style:padding-left="1.35rem">
 												<span class="w-6 shrink-0" aria-hidden="true"></span>
 												<button
 													type="button"
-													class={cn(
-														selectClass,
-														'min-h-7 py-1 text-xs',
-														!active && 'text-muted-foreground'
-													)}
-													aria-current={active ? 'true' : undefined}
-													onclick={() => onselect(b.key, s.view)}
+													class={selectClass}
+													aria-current={mailbox === b.key && view === 'inbox' ? 'true' : undefined}
+													onclick={() => onselect(b.key, 'inbox')}
 												>
-													<SysIcon class="size-3.5 shrink-0" aria-hidden="true" />
-													<span class="flex-1">{s.label}</span>
-													{#if s.view === 'spam' && b.spamCount}
-														<span class="tabular-nums">{b.spamCount}</span>
-													{/if}
+													<Inbox class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+													<span class="flex-1">Posteingang</span>
+													<CountBadge count={b.inboxUnread} variant="info" />
 												</button>
 											</div>
 										</li>
-									{/each}
-									{#if b.kind !== 'unassigned'}
-										<li>
-											<div class="flex items-center gap-1" style:padding-left="1.35rem">
-												<span class="w-6 shrink-0" aria-hidden="true"></span>
-												<button
-													type="button"
-													class="focus-ring flex min-h-7 flex-1 items-center gap-2 rounded-md py-1 pr-2 text-left text-xs text-link hover:bg-muted/60"
-													onclick={() => onfolderaction('create', b, null)}
-												>
-													<Plus class="size-3.5 shrink-0" aria-hidden="true" />
-													Ordner anlegen
-												</button>
-											</div>
-										</li>
-									{/if}
-								</ul>
-							{/if}
-						</li>
-					{/each}
-				</ul>
+										{@render folderRows(b, trees.get(b.key) ?? [])}
+										{#each SYSTEM_VIEWS.filter(
+											(s) => s.view !== 'sent' || b.kind !== 'unassigned'
+										) as s (s.view)}
+											{@const SysIcon = s.icon}
+											{@const active = mailbox === b.key && view === s.view}
+											<li>
+												<div class={rowClass(active, false)} style:padding-left="1.35rem">
+													<span class="w-6 shrink-0" aria-hidden="true"></span>
+													<button
+														type="button"
+														class={cn(
+															selectClass,
+															'min-h-7 py-1 text-xs',
+															!active && 'text-muted-foreground'
+														)}
+														aria-current={active ? 'true' : undefined}
+														onclick={() => onselect(b.key, s.view)}
+													>
+														<SysIcon class="size-3.5 shrink-0" aria-hidden="true" />
+														<span class="flex-1">{s.label}</span>
+														{#if s.view === 'spam' && b.spamCount}
+															<span class="tabular-nums">{b.spamCount}</span>
+														{/if}
+													</button>
+												</div>
+											</li>
+										{/each}
+										{#if b.kind !== 'unassigned'}
+											<li>
+												<div class="flex items-center gap-1" style:padding-left="1.35rem">
+													<span class="w-6 shrink-0" aria-hidden="true"></span>
+													<button
+														type="button"
+														class="focus-ring flex min-h-7 flex-1 items-center gap-2 rounded-md py-1 pr-2 text-left text-xs text-link hover:bg-muted/60"
+														onclick={() => onfolderaction('create', b, null)}
+													>
+														<Plus class="size-3.5 shrink-0" aria-hidden="true" />
+														Ordner anlegen
+													</button>
+												</div>
+											</li>
+										{/if}
+									</ul>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				{/if}
 			</nav>
 		{/snippet}
 	</ContextMenu.Trigger>
