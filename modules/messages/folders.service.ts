@@ -26,6 +26,12 @@ import {
 	subtreeHeight,
 	wouldCycle
 } from './folders';
+import {
+	serverCreateFolder,
+	serverDeleteFolders,
+	serverMoveMails,
+	serverRenameFolder
+} from './imap-sync.service';
 import { isSharedMailbox, UNASSIGNED } from './mailbox';
 import {
 	type AccessibleMailbox,
@@ -216,6 +222,12 @@ export async function createFolder(
 		if (isUniqueViolation(e)) throw errors.conflict(NAME_TAKEN);
 		throw e;
 	}
+	try {
+		await serverCreateFolder(box.key, id);
+	} catch (e) {
+		await mdb().transaction((tx) => tx.execute(sql`DELETE FROM inbox_folders WHERE id = ${id}`));
+		throw e;
+	}
 	await core.audit.logFromContext(ctx, 'messages.inbox.folder-created', {
 		target: id,
 		metadata: { shared: isSharedMailbox(box.key), depth }
@@ -263,6 +275,16 @@ export async function updateFolder(
 		if (isUniqueViolation(e)) throw errors.conflict(NAME_TAKEN);
 		throw e;
 	}
+	try {
+		await serverRenameFolder(box.key, id);
+	} catch (e) {
+		await mdb().transaction((tx) =>
+			tx.execute(
+				sql`UPDATE inbox_folders SET name = ${folder.name}, parent_id = ${folder.parentId} WHERE id = ${id}`
+			)
+		);
+		throw e;
+	}
 	await core.audit.logFromContext(ctx, 'messages.inbox.folder-updated', {
 		target: id,
 		metadata: { shared: isSharedMailbox(box.key), renamed: name !== folder.name, moved }
@@ -273,6 +295,11 @@ export async function updateFolder(
 /** Ordner samt Unterordnern löschen; enthaltene Mails gehen zurück in den Posteingang */
 export async function deleteFolder(ctx: RequestContext, id: string): Promise<DeleteFolderResult> {
 	const { box } = await requireFolder(ctx, id);
+	const subtree = await mdb().transaction(async (tx) => [
+		id,
+		...descendantIds(await foldersOfMailbox(tx, box.key), id)
+	]);
+	await serverDeleteFolders(box.key, subtree);
 	const result = await mdb().transaction(async (tx) => {
 		await lockMailbox(tx, box.key);
 		const all = await foldersOfMailbox(tx, box.key);
@@ -337,6 +364,11 @@ export async function moveMails(
 		]);
 	}
 	const ids = mails.map((m) => m.id);
+	if (input.folderId) {
+		const folderId = input.folderId;
+		await mdb().transaction((tx) => requireTargetFolder(tx, key, folderId, 'folderId'));
+	}
+	await serverMoveMails(ids, { folderId: input.folderId });
 	await mdb().transaction(async (tx) => {
 		if (input.folderId) await requireTargetFolder(tx, key, input.folderId, 'folderId');
 		await tx.execute(
@@ -362,6 +394,8 @@ export async function bulkAction(
 	const mails = await loadAccessibleMails(ctx, input.ids);
 	const ids = mails.map((m) => m.id);
 	const userId = ctx.userId ?? '';
+	if (input.action === 'delete') await serverMoveMails(ids, { trash: true });
+	if (input.action === 'restore') await serverMoveMails(ids, { restore: true });
 	await mdb().transaction(async (tx) => {
 		switch (input.action) {
 			case 'read':

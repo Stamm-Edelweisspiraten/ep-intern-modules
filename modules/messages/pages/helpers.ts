@@ -60,7 +60,6 @@ export interface ServerForm {
 	user: string;
 	/** leer = gespeichertes Passwort behalten */
 	password: string;
-	folder: string;
 }
 
 /** Kurzes Datum für die Mailliste: heute die Uhrzeit, dieses Jahr „12. Nov.“, sonst „12.11.24“ */

@@ -20,7 +20,8 @@ import {
 } from '$lib/sdk/server';
 import { folderPathOf, mailboxStats } from './folders.service';
 import { inboxDocument, inlineCidImages, neutralizeLinks, quoteForEditor } from './html';
-import { loadInboxConfig } from './inbound.service';
+import { serverMoveMails } from './imap-sync.service';
+import { loadInboxConfig, pollSoon } from './inbound.service';
 import { notifyNewMail } from './inbox-notify.service';
 import { isSharedMailbox, prefixedSubject, UNASSIGNED } from './mailbox';
 import {
@@ -135,6 +136,9 @@ export async function listMailboxes(ctx: RequestContext): Promise<MailboxesRespo
 	);
 	const canManage = core.permissions.has(ctx, PERM_INBOX_MANAGE);
 	const cfg = await loadInboxConfig();
+	const ownImap = await hasOwnImapMailboxes();
+	// Wer den Posteingang öffnet, bekommt neue Mails sofort (statt bis zu einer Minute später)
+	if (ownImap) pollSoon();
 	let lastPoll: MailboxesResponse['lastPoll'] = null;
 	if (canManage) {
 		const [state] = await mdb().transaction((tx) =>
@@ -156,7 +160,7 @@ export async function listMailboxes(ctx: RequestContext): Promise<MailboxesRespo
 			spamCount: stats.spam.get(b.key) ?? 0
 		})),
 		// Posteingang aktiv: Catch-all an oder mindestens ein Postfach mit eigenem IMAP-Server
-		enabled: cfg.enabled || (await hasOwnImapMailboxes()),
+		enabled: cfg.enabled || ownImap,
 		canManage,
 		lastPoll
 	};
@@ -501,6 +505,7 @@ export async function setDeleted(
 	deleted: boolean
 ): Promise<{ deleted: boolean }> {
 	const { box } = await loadInboxRow(ctx, id);
+	await serverMoveMails([id], deleted ? { trash: true } : { restore: true });
 	await mdb().transaction((tx) =>
 		tx.execute(
 			deleted

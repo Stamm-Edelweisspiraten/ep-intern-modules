@@ -285,6 +285,8 @@
 	}
 
 	void loadBoxes();
+	// Der Server gleicht beim Öffnen sofort ab – kurz danach still nachladen
+	setTimeout(() => void refresh(), 6000);
 
 	// Postfach, Ordner, Filter, Suche oder Seite geändert → Liste neu laden und Ort in der URL merken
 	$effect(() => {

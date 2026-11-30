@@ -48,15 +48,14 @@
 		smtp: 'extra-mailbox-smtp-server'
 	};
 
-	function serverForm(kind: 'imap' | 'smtp', s: (ExtraMailboxServer & { folder?: string }) | null) {
+	function serverForm(kind: 'imap' | 'smtp', s: ExtraMailboxServer | null) {
 		return {
 			enabled: !!s,
 			host: s?.host ?? '',
 			port: String(s?.port ?? (kind === 'imap' ? 993 : 587)),
 			secure: s?.secure ?? kind === 'imap',
 			user: s?.user ?? '',
-			password: '',
-			folder: s?.folder ?? 'INBOX'
+			password: ''
 		} satisfies ServerForm;
 	}
 	function serverPayload(kind: 'imap' | 'smtp', f: ServerForm) {
@@ -68,7 +67,7 @@
 			user: f.user.trim(),
 			...(f.password ? { password: f.password } : {})
 		};
-		return kind === 'imap' ? { ...base, folder: f.folder.trim() } : base;
+		return base;
 	}
 
 	let name = $state('');

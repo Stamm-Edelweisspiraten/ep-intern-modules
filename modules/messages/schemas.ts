@@ -753,15 +753,7 @@ const serverFields = {
 export const imapServerInput = z
 	.object({
 		...serverFields,
-		user: z.string().trim().min(1, 'Bitte den Benutzer eingeben').max(254),
-		folder: z
-			.string()
-			.trim()
-			.max(100)
-			// biome-ignore lint/suspicious/noControlCharactersInRegex: Steuerzeichen werden bewusst erkannt
-			.regex(/^[^\u0000-\u001f\u007f*%"\\]*$/, 'Ungültiger Ordnername')
-			.default('INBOX')
-			.transform((v) => v || 'INBOX')
+		user: z.string().trim().min(1, 'Bitte den Benutzer eingeben').max(254)
 	})
 	.strict();
 export type ImapServerInput = z.infer<typeof imapServerInput>;
@@ -850,8 +842,7 @@ export interface ExtraMailboxServer {
 }
 
 export interface ExtraMailboxImap extends ExtraMailboxServer {
-	folder: string;
-	/** letzter Abruf */
+	/** letzter Abgleich */
 	lastAt: string | null;
 	status: 'ok' | 'error' | null;
 	message: string | null;

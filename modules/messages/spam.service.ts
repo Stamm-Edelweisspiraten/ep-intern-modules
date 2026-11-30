@@ -21,6 +21,7 @@ import {
 	userLabel
 } from '$lib/sdk/server';
 import type { MembersService } from '$modules/members/contract';
+import { serverMoveMails } from './imap-sync.service';
 import type { ParsedInbound } from './inbound-parse';
 import { accessibleMailboxes, loadMailboxDirectory } from './mailbox.service';
 import {
@@ -202,6 +203,8 @@ export async function markSpam(ctx: RequestContext, input: SpamMarkInput): Promi
 		: [];
 	const kind: SenderRuleKind = input.spam ? 'block' : 'allow';
 	const ids = mails.map((m) => m.id);
+	// Postfächer mit eigenem Server: auch dort in den Spam-Ordner bzw. zurück in den Posteingang
+	await serverMoveMails(ids, input.spam ? { junk: true } : { unjunk: true });
 	const userId = ctx.userId ?? null;
 	const result = await mdb().transaction(async (tx) => {
 		const [count] = await rowsOf(tx, sql`SELECT count(*) AS n FROM sender_rules`);

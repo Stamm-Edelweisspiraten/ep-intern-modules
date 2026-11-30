@@ -15,15 +15,16 @@ Einzelversand je Empfänger im Hintergrund, Verlauf mit Status je Empfänger, **
 | `ui.ts` | Routen `''` → `InboxPage`, `sent` → `HistoryPage`, `new` → `ComposePage` (`?reply=<id>[&mode=reply-all]`, `?forward=<id>`), `admin` → `MailboxAdminPage`, `inbox/:id` → `InboxMessagePage`, `:id` → `MessageDetailPage`; `profileSections` „Posteingang“ (`InboxNotificationsCard`) |
 | `module.ts` | Manifest (Rechte), Einstellungen `messages.*` inkl. `messages.imap.*`/`messages.inbox.retentionDays`, Jobs `resume` (stündlich), `inbox-poll` (jede Minute), `cleanup` (täglich), `onUserDeleted`/`subjectExport` (`privacy.ts`), Endpoints |
 | `mailbox.ts` (rein) | Postfach-Schlüssel, `buildAddressIndex`/`routeAddresses` (Zuordnung, Mehrdeutigkeit), `senderKeyFor`/`mailboxKeyForSender`, `prefixedSubject` |
-| `imap.client.ts` | Hülle um `imapflow` (`fetch`, `fetchNew` ab UID, `move`, `close`), Testersatz `setImapConnectorForTests`; `verifySmtp` (nodemailer, Testersatz `setSmtpVerifierForTests`) |
+| `imap.client.ts` | Hülle um `imapflow`: Catch-all-Sitzung (`fetch`, `move`, `close`, Testersatz `setImapConnectorForTests`), ganzes Postfach `openImapAccount` (Ordner, UIDs, Kopfdaten, Inhalt, Verschieben mit UID-Zuordnung, Ordner anlegen/umbenennen/löschen; Testersatz `setImapAccountForTests`); `verifySmtp` (nodemailer, Testersatz `setSmtpVerifierForTests`) |
+| `imap-sync.service.ts` | Abgleich in beide Richtungen für Postfächer mit eigenem IMAP-Server: `syncOwnMailboxes` (Server → App), `serverMoveMails`, `serverCreateFolder`, `serverRenameFolder`, `serverDeleteFolders` (App → Server), Sperre je Postfach |
 | `inbound-parse.ts` | `parseInbound` (`mailparser`): Adressen, Zustell-Empfänger, Message-IDs, Spam/Automatik/`X-EP-Intern`, `Authentication-Results`, `serverSpamScoreOf` (`X-Spam-Score`, `score=` in `X-Spam-Status`, `X-Rspamd-Score`) |
 | `spam-rules.ts` (rein) | Spam-Bewertung `scoreSpam` (Punkte + Gründe, Schwelle `SPAM_THRESHOLD` 5), `extractLinks`, `baseDomain`, `parseSenderPattern`, `matchSenderRule` |
 | `spam.service.ts` | `loadSpamEnvironment`/`evaluateSpam` (Abruf), `markSpam` („Spam“/„Kein Spam“), Sperr-/Vertrauensliste `listSenderRules`/`createSenderRule`/`deleteSenderRule`, `loadOwnDomains` |
 | `mailbox.service.ts` | `loadMailboxDirectory` (systemweit: Adresse → Postfach + berechtigte Konten), `accessibleMailboxes(ctx)`, `requireMailbox` |
-| `inbound.service.ts` | `pollInbox` (Postfächer mit eigenem IMAP-Server, dann Catch-all: Abruf, Zuordnung, Speichern, erst danach IMAP-MOVE), `testConnection`, `cleanupInbox`, `loadInboxConfig` |
+| `inbound.service.ts` | `pollInbox` (Postfächer mit eigenem IMAP-Server über `imap-sync.service.ts`, dann Catch-all: Abruf, Zuordnung, Speichern, erst danach IMAP-MOVE), `pollSoon` (sofort im Hintergrund, ≤ alle 20 s), `importOne`/`relocate` (mit Server-Ort), `testConnection`, `cleanupInbox`, `loadInboxConfig` |
 | `inbox.service.ts` | Postfächer mit Ungelesen-Zähler, Liste, Detail (cid-Bilder als `data:`), gelesen/Papierkorb, Zuordnen, Anhänge, `composePrefill` |
 | `inbox-notify.service.ts` | Benachrichtigungen `inbox-new`/`inbox-replied` über `core.notifications`, `notificationScopesFor`, Übernahme alter Einstellungen |
-| `extra-mailbox.service.ts` | Zusätzliche Postfächer und Weiterleitungen: Verzeichnis-Einträge (`extraDirectoryEntries`, `loadAliasRows`), `myExtraMailboxes(ctx)`, Verwaltung (CRUD, Adresskonflikt 409, Löschen → „Nicht zugeordnet“), Freigabe-Suche; eigene Mailserver (`imapMailboxes`, `saveImapState`, `smtpForSender`, `testMailboxServers`) |
+| `extra-mailbox.service.ts` | Zusätzliche Postfächer und Weiterleitungen: Verzeichnis-Einträge (`extraDirectoryEntries`, `loadAliasRows`), `myExtraMailboxes(ctx)`, Verwaltung (CRUD, Adresskonflikt 409, Löschen → „Nicht zugeordnet“), Freigabe-Suche; eigene Mailserver (`imapMailboxes`, `saveImapState`, `smtpForSender`, `testMailboxServers`; neuer Server → Abgleich von vorn) |
 | `mailboxes-admin.endpoints.ts` | REST der Verwaltung `/admin/…` (Recht `messages.mailbox.manage`) |
 | `folders.ts` (rein), `folders.service.ts` | Ordner je Postfach: Baum/Pfad/Tiefe/Zyklus; Anlegen/Umbenennen/Verschieben/Löschen, `moveMails`, `bulkAction`, `mailboxStats` (Zähler je Ordner) |
 | `trial.service.ts`, `age-range.ts` (rein, Kopie `website/src/lib/age-range.ts`) | Probestunden-Formular der Website → Postfach der passenden Gruppe (siehe unten); Altersangaben lesen (`parseAgeRange`, `groupsForAge`) |
@@ -36,7 +37,7 @@ Einzelversand je Empfänger im Hintergrund, Verlauf mit Status je Empfänger, **
 | `delivery.service.ts` | `createMessage`, `previewMessage`, `getMessage`, `listMessages`, `retryMessage`, Versand (`deliver`), `resumeDeliveries`, `cleanup` |
 | `messages.endpoints.ts` | REST (siehe unten) |
 | `pages/` | `InboxPage` (3 Spalten mit Lesebereich, Tastenkürzel `inbox-keys.ts`), `MailboxTree` (Ordnerbaum mit Drag & Drop und Rechtsklick), `FolderDialog`, `MoveToFolderDialog`, `inbox-drag.svelte.ts`, `InboxMessagePage`, `InboxNotificationsCard`, `MessagesTabs`, `HistoryPage`, `ComposePage`, `MessageDetailPage`, `MailboxAdminPage` (Reiter Postfächer | Weiterleitungen), `ExtraMailboxDialog`, `MailServerFields`, `helpers.ts` |
-| `migrations/0001_init.sql`, `0002_layout.sql`, `0003_inbox.sql`, `0004_inbox_folders.sql`, `0005_spam.sql`, `0006_extra_mailboxes.sql`, `0007_mailbox_servers.sql` | `messages`, `message_recipients`, `message_attachments`; Layout; Posteingang (`inbox_messages`, `inbox_attachments`, `inbox_reads`, `inbox_notification_prefs`, `inbox_poll_state`, Spalten für Verlauf/Message-IDs an `messages`/`message_recipients`); Ordner (`inbox_folders`, `inbox_messages.folder_id`); Spam; Zusatzpostfächer (`extra_mailboxes`, `extra_mailbox_shares`, `mailbox_aliases`); IMAP/SMTP-Spalten an `extra_mailboxes`, Freigabe-Typ `role` |
+| `migrations/0001_init.sql`, `0002_layout.sql`, `0003_inbox.sql`, `0004_inbox_folders.sql`, `0005_spam.sql`, `0006_extra_mailboxes.sql`, `0007_mailbox_servers.sql` | `messages`, `message_recipients`, `message_attachments`; Layout; Posteingang (`inbox_messages`, `inbox_attachments`, `inbox_reads`, `inbox_notification_prefs`, `inbox_poll_state`, Spalten für Verlauf/Message-IDs an `messages`/`message_recipients`); Ordner (`inbox_folders`, `inbox_messages.folder_id`); Spam; Zusatzpostfächer (`extra_mailboxes`, `extra_mailbox_shares`, `mailbox_aliases`); IMAP/SMTP-Spalten an `extra_mailboxes`, Server-Ort `imap_path`/`imap_uid` an `inbox_messages`, `inbox_folders.imap_path`, `imap_folder_state`, Freigabe-Typ `role` |
 
 ## Rechte
 | Schlüssel | Bedeutung |
@@ -303,20 +304,33 @@ Opt-out/Abbestellen, Vorlagen, zeitgesteuerter Versand, Platzhalter („Hallo {{
 Nutzerwunsch: mehrere echte Postfächer mit eigenen IMAP-Zugangsdaten (Server, Port, TLS, Benutzer, Passwort, Ordner) und eigenem SMTP-Versand,
 freigegeben an Benutzer*innen, Mitglieder, Gruppen und Rollen; Nachrichten-Oberfläche wie ein Mailprogramm. Entscheidung: **bestehende
 Zusatzpostfächer erweitern** (keine zweite Konten-Verwaltung); ohne Zugangsdaten bleibt alles wie bisher (Catch-all, Stamm-SMTP).
-- **Daten** (`extra_mailboxes`): `imap_host|port|secure|user|password_enc|folder`, Fortschritt `imap_uid_validity|last_uid`, Status
-  `imap_last_at|status|message`; `smtp_host|port|secure|user|password_enc`. Passwörter mit `core.crypto.forModule('messages')` (Backup: `mod_*`-Textspalte),
-  **nie ausgeliefert** (`hasPassword`); leer = behalten, neuer Server/Port/Benutzer ohne neues Passwort → verworfen. Anderer Server/Benutzer/Ordner
-  setzt den UID-Fortschritt zurück. `extra_mailbox_shares.principal_type` zusätzlich `role` (`EXTRA_SHARE_TYPES`).
-- **Abruf** (Job `inbox-poll` jede Minute bzw. „Jetzt abrufen“, eine Sperre je Prozess): zuerst alle Postfächer mit IMAP + Passwort (am längsten nicht
-  abgerufene zuerst), dann – falls an – das Catch-all. Je Postfach `fetchNew(UID > last_uid)` ≤ 50, **direkt** ins Postfach `extra:<id>` (keine
-  Zuordnung über Adressen), **kein MOVE** – die Mails bleiben auf dem Server (Postfach evtl. parallel im Mailprogramm). Spam, Thread, Anhänge,
-  Doppelimport-Schutz und Benachrichtigungen wie beim Catch-all (`importOne` mit festem Ziel). Fehler bei einer Mail beendet den Lauf dieses
-  Postfachs an dieser Mail (nächste Minute erneut); Verbindungsfehler → Status `error`, andere Postfächer laufen weiter. UIDVALIDITY geändert → von vorn.
-  Directory/Spam-Umgebung werden nur geladen, wenn Mails da sind. `MailboxesResponse.enabled` ist auch ohne Catch-all an, sobald ein Postfach IMAP hat.
+- **Daten**: `extra_mailboxes.imap_host|port|secure|user|password_enc`, erkannte Sonderordner `imap_trash|imap_junk`, Status
+  `imap_last_at|status|message`; `smtp_host|port|secure|user|password_enc`. Server-Ort je Mail `inbox_messages.imap_path|imap_uid`, Server-Ordner je
+  App-Ordner `inbox_folders.imap_path` (eindeutig je Postfach), Stand je Server-Ordner `imap_folder_state(mailbox_key, path, uid_validity, last_uid)`.
+  Passwörter mit `core.crypto.forModule('messages')` (Backup: `mod_*`-Textspalte), **nie ausgeliefert** (`hasPassword`); leer = behalten, neuer
+  Server/Port/Benutzer ohne neues Passwort → verworfen und Abgleich von vorn (Server-Orte gelöscht, Mails über die Message-ID wiedererkannt).
+  `extra_mailbox_shares.principal_type` zusätzlich `role` (`EXTRA_SHARE_TYPES`).
+- **Abgleich in beide Richtungen** (Nutzerentscheidung 2026-11-30: das Postfach bleibt parallel in jedem Mailprogramm nutzbar; Sonderordner zuordnen;
+  Gelesen beim ersten Import übernehmen) – `imap-sync.service.ts`:
+  - **Server → App** (Job `inbox-poll` jede Minute, „Jetzt abrufen“ und `pollSoon` beim Laden von GET `/mailboxes`; Zeitbudget 40 s je Lauf,
+    ≤ 200 neue Mails je Ordner und Lauf, große Postfächer kommen über mehrere Läufe): alle Server-Ordner werden App-Ordner (Hierarchie über den
+    Trenner, > 3 Ebenen bzw. > 100 Ordner → nächsthöherer Ordner; gleichnamiger App-Ordner wird übernommen); `INBOX` = Posteingang, `\Junk` → Spam,
+    `\Trash` → Papierkorb, `\Sent` → Ordner „Gesendet (Server)“, `\Drafts`/`\All`/`\Flagged`/`\Important` übersprungen (Erkennung über
+    SPECIAL-USE bzw. Namen durch imapflow). Server-Ordner weg → App-Ordner weg (nur wenn die Liste `INBOX` enthält); App-Ordner ohne Server-Ordner
+    werden dort angelegt. Je Ordner neue UIDs (> `last_uid`, noch nicht bekannt): erst Kopfdaten; Message-ID schon im Postfach → nur Ort nachziehen
+    (`relocate`: Ordner, Spam, Papierkorb folgen dem Server – **kein erneutes Herunterladen**), sonst laden und `importOne` mit Ort (Gelesen auf dem
+    Server → `inbox_reads` aller Berechtigten; keine Benachrichtigung beim ersten Abgleich eines Ordners). UIDVALIDITY geändert → von vorn.
+    Nach einem **vollständigen** Lauf: auf dem Server verschwundene Mails → Papierkorb der App (Server-Ort entfernt).
+  - **App → Server** (vor der Änderung in der App; Serverfehler → 503 „Mailserver von …“, in der App ändert sich nichts): Verschieben (`moveMails`),
+    Papierkorb/Wiederherstellen (`bulkAction`, `setDeleted`; ohne Papierkorb-Ordner bleibt die Mail auf dem Server), Spam/Kein Spam (`markSpam`:
+    Junk ↔ `INBOX`; mitverschobene Mails desselben Absenders nur in der App), Ordner anlegen (danach, Fehler → Ordner zurückgenommen), umbenennen/
+    verschieben (danach, Fehler → zurück; Pfade von Unterordnern, Mails und Stand werden umgeschrieben), löschen (vorher: Mails des Ordners auf dem
+    Server nach `INBOX`, dann Ordner löschen). Neue UIDs aus UIDPLUS; ohne UIDPLUS findet der nächste Abgleich die Mail über die Message-ID.
+  - Je Postfach immer nur ein Vorgang gleichzeitig (Sperre je Prozess). Gelesen/ungelesen bleibt je Person in der App (nicht zurück zum Server).
 - **Versand**: Nachricht mit `mailbox_key = extra:<id>` und `smtp_host` → `core.mail.sendMessage({ smtp })` (Core-Erweiterung, siehe unten). Antwortadresse
   aus einem Zusatzpostfach ist immer dessen Adresse.
-- **Verwaltung**: `extraMailboxInput`/`…UpdateInput` mit `imap`/`smtp` (`null` = entfernen, fehlt = unverändert); POST `/admin/mailboxes/:id/test`
-  (manage, 10/min) → `{ imap: {ok,message}|null, smtp: … }` (IMAP anmelden + Ordner öffnen, SMTP `verify`; nichts wird verändert, Meldungen ohne
+- **Verwaltung**: `extraMailboxInput`/`…UpdateInput` mit `imap` (ohne Ordner – alle werden abgeglichen)/`smtp` (`null` = entfernen, fehlt = unverändert); POST `/admin/mailboxes/:id/test`
+  (manage, 10/min) → `{ imap: {ok,message}|null, smtp: … }` (IMAP anmelden + Posteingang öffnen, SMTP `verify`; nichts wird verändert, Meldungen ohne
   Zugangsdaten). `ExtraMailboxDialog`: Abschnitte „Empfang über eigenen IMAP-Server“ / „Versand über eigenen SMTP-Server“ (`MailServerFields`, Schalter,
   TLS-Schalter zieht 993↔143 bzw. 465↔587 mit), Knopf „Speichern und testen“, Freigabe-Suche mit Rollen. `MailboxAdminPage`: Spalte „Verbindung“
   (Catch-all | IMAP-Host mit Status/letztem Abruf im Tooltip | SMTP-Host).
@@ -330,10 +344,11 @@ Zusatzpostfächer erweitern** (keine zweite Konten-Verwaltung); ohne Zugangsdate
   Dialog/Menü): j/k ↑↓, Enter/o, r, a, f, c, u, x, #/Entf, !, /, Esc, ? (Übersicht). „Gesendet“ bleibt eine Tabelle.
 - **Core-Erweiterung** (kalypzo-atrium, Branch `feat/mail-smtp-override`): `MailMessage.smtp` / `core.mail.sendMessage({ smtp })` → eigener nodemailer-Transport
   ohne Pool (gleiche TLS-Regeln `smtpTransportOptions`, `from` Pflicht, Host/Port geprüft); Submodul `.core` muss danach auf den neuen Tag.
-- **Tests**: `tests/integration/messages-mailbox-servers.test.ts` (IMAP-Ersatz je Host: direkt ins Postfach, kein MOVE, kein Doppelimport, UIDVALIDITY,
+- **Tests**: `tests/integration/messages-mailbox-servers.test.ts` (IMAP-Ersatz mit Ordnern: alle Ordner/Sonderordner/Gelesen, kein Doppelimport, UIDVALIDITY,
+  im Mailprogramm verschoben/gelöscht/Ordner neu und weg ohne erneutes Laden, App → Server für Verschieben/Papierkorb/Spam/Ordner, 503 ohne Änderung,
   kaputter Server, Passwort nie in Antworten/verschlüsselt/verworfen, Versand über Postfach-SMTP, Verbindungstest, Rollen-Freigabe),
   `tests/unit/messages-inbox-keys.test.ts`; Core `tests/integration/mail-transport.test.ts`.
-- **Offen**: keine Kopie gesendeter Mails im „Gesendet“-Ordner des IMAP-Servers (APPEND); kein IMAP IDLE (1 min); nur Passwort-Anmeldung (kein OAuth);
-  Gelesen/Ordner werden nicht auf den Server zurückgespiegelt; SMTP ohne Pool (neue Verbindung je Mail); eine dauerhaft kaputte Mail hält ihr Postfach auf
-  (Status zeigt sie); 3-Spalten-Ansicht und Schnellaktionen nicht per E2E geprüft.
+- **Offen**: keine Kopie gesendeter Mails im „Gesendet“-Ordner des IMAP-Servers (APPEND); kein IMAP IDLE (1 min bzw. beim Öffnen); nur Passwort-Anmeldung
+  (kein OAuth); Gelesen-Status nur beim ersten Import vom Server, nie zurück; SMTP ohne Pool (neue Verbindung je Mail); eine dauerhaft kaputte Mail hält
+  ihr Postfach auf (Status zeigt sie); Server-Ordner mit mehr als 3 Ebenen werden flach; Mehrinstanz-Betrieb (Sperre je Prozess); 3-Spalten-Ansicht und Schnellaktionen nicht per E2E geprüft.
 

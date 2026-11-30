@@ -1,7 +1,11 @@
 /**
- * Zusatzpostfächer mit eigenem Mailserver (Migr. 0007): IMAP-Abruf direkt ins Postfach (ohne MOVE, Fortschritt
- * über UID, UIDVALIDITY-Wechsel), Passwort nie in Antworten und verworfen bei neuem Server, Versand über das
- * Postfach-SMTP, Verbindungstest, Freigabe an eine Rolle, ein kaputter Server hält andere nicht auf.
+ * Zusatzpostfächer mit eigenem Mailserver (Migr. 0007), Abgleich in beide Richtungen mit einem IMAP-Ersatz:
+ * - Server → App: alle Ordner (Unterordner, Gesendet; Entwürfe nicht), Spam/Papierkorb, Gelesen beim ersten Import,
+ *   kein Doppelimport, auf dem Server verschoben (ohne neues Herunterladen) / gelöscht, Ordner neu/gelöscht
+ * - App → Server: Verschieben, Papierkorb/Wiederherstellen, Spam/Kein Spam, Ordner anlegen/umbenennen/löschen;
+ *   Server nicht erreichbar → 503 und in der App ändert sich nichts
+ * - Passwort nie in Antworten, verworfen bei neuem Server; Versand über das Postfach-SMTP; Verbindungstest;
+ *   Freigabe an eine Rolle; ein kaputter Server hält andere nicht auf
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
@@ -10,7 +14,9 @@ import type { RequestContext } from '$lib/sdk/types';
 import membersModule from '$modules/members/module';
 import { deliveriesIdleForTests } from '$modules/messages/delivery.service';
 import {
-	type ImapConfig,
+	type ImapAccount,
+	type ImapFolderInfo,
+	setImapAccountForTests,
 	setImapConnectorForTests,
 	setSmtpVerifierForTests
 } from '$modules/messages/imap.client';
@@ -18,8 +24,9 @@ import messagesModule from '$modules/messages/module';
 import type {
 	ExtraMailbox,
 	InboxListResponse,
-	MailboxServerTest,
-	PollResult
+	InboxSummary,
+	MailboxesResponse,
+	MailboxServerTest
 } from '$modules/messages/schemas';
 import {
 	bootstrapAdmin,
@@ -44,36 +51,149 @@ import {
 let close: () => Promise<void>;
 let admin: RequestContext;
 const keys: Record<string, string> = {};
-let lesenRoleId = '';
+let teamRoleId = '';
 
-// --- IMAP-Ersatz: je Host ein Postfach --------------------------------------------------------
+// --- IMAP-Ersatz: je Host ein Postfach mit Ordnern ---------------------------------------------
 
-interface FakeBox {
-	uidValidity: number;
-	mails: { uid: number; source: Buffer }[];
-	fail?: boolean;
+interface FakeMail {
+	source: Buffer;
+	seen: boolean;
+	messageId: string;
 }
-const servers: Record<string, FakeBox> = {};
-const logins: ImapConfig[] = [];
-let moves = 0;
+interface FakeFolder {
+	uidValidity: number;
+	next: number;
+	mails: Map<number, FakeMail>;
+	specialUse: string | null;
+}
+interface FakeServer {
+	folders: Map<string, FakeFolder>;
+	fail?: boolean;
+	sourceCalls: number;
+}
+const servers: Record<string, FakeServer> = {};
 let counter = 0;
 
-function mail(host: string, to: string, subject: string): void {
-	const box = (servers[host] ??= { uidValidity: 1, mails: [] });
-	const source = [
-		'From: Petra Extern <petra@extern.example>',
-		`To: ${to}`,
-		`Subject: ${subject}`,
-		`Date: ${new Date(Date.now() - 60_000).toUTCString()}`,
-		`Message-ID: <s${++counter}.${Date.now()}@extern.example>`,
-		'MIME-Version: 1.0',
-		'Content-Type: text/plain; charset=utf-8',
-		'',
-		'Hallo!',
-		''
-	].join('\r\n');
-	const uid = (box.mails.at(-1)?.uid ?? 0) + 1;
-	box.mails.push({ uid, source: Buffer.from(source, 'utf8') });
+function server(host: string, extra: [string, string | null][] = []): FakeServer {
+	const s: FakeServer = { folders: new Map(), sourceCalls: 0 };
+	for (const [path, use] of [['INBOX', '\\Inbox'], ...extra] as [string, string | null][]) {
+		s.folders.set(path, { uidValidity: 1, next: 1, mails: new Map(), specialUse: use });
+	}
+	servers[host] = s;
+	return s;
+}
+function mail(s: FakeServer, path: string, subject: string, seen = false): string {
+	const messageId = `<srv${++counter}.${Date.now()}@extern.example>`;
+	const source = Buffer.from(
+		[
+			'From: Petra Extern <petra@extern.example>',
+			'To: lager@lager.test',
+			`Subject: ${subject}`,
+			`Date: ${new Date(Date.now() - 60_000).toUTCString()}`,
+			`Message-ID: ${messageId}`,
+			'MIME-Version: 1.0',
+			'Content-Type: text/plain; charset=utf-8',
+			'',
+			'Hallo!',
+			''
+		].join('\r\n'),
+		'utf8'
+	);
+	const f = s.folders.get(path)!;
+	f.mails.set(f.next++, { source, seen, messageId });
+	return messageId;
+}
+/** Wo liegt die Mail auf dem Server? */
+function whereIs(s: FakeServer, subject: string): string | null {
+	for (const [path, f] of s.folders) {
+		for (const m of f.mails.values())
+			if (m.source.toString().includes(`Subject: ${subject}\r`)) return path;
+	}
+	return null;
+}
+/** Wie ein Mailprogramm: Mail auf dem Server verschieben */
+function serverMove(s: FakeServer, subject: string, to: string) {
+	for (const f of s.folders.values()) {
+		for (const [uid, m] of f.mails) {
+			if (m.source.toString().includes(`Subject: ${subject}\r`)) {
+				f.mails.delete(uid);
+				const dst = s.folders.get(to)!;
+				dst.mails.set(dst.next++, m);
+				return;
+			}
+		}
+	}
+}
+
+function fakeAccount(s: FakeServer): ImapAccount {
+	const folder = (path: string) => {
+		const f = s.folders.get(path);
+		if (!f) throw new Error(`Ordner ${path} fehlt`);
+		return f;
+	};
+	return {
+		async listFolders() {
+			return [...s.folders.entries()].map(([path, f]): ImapFolderInfo => {
+				const parts = path.split('/');
+				return {
+					path,
+					name: parts.at(-1)!,
+					parentPath: parts.slice(0, -1).join('/'),
+					delimiter: '/',
+					specialUse: f.specialUse,
+					noselect: false
+				};
+			});
+		},
+		async uids(path) {
+			const f = folder(path);
+			return { uidValidity: f.uidValidity, uids: [...f.mails.keys()].sort((a, b) => a - b) };
+		},
+		async envelopes(path, uids) {
+			const f = folder(path);
+			return uids
+				.filter((u) => f.mails.has(u))
+				.map((u) => {
+					const m = f.mails.get(u)!;
+					return { uid: u, size: m.source.length, messageId: m.messageId, seen: m.seen };
+				});
+		},
+		async source(path, uid) {
+			s.sourceCalls++;
+			const m = folder(path).mails.get(uid);
+			return m ? { uid, size: m.source.length, source: m.source, truncated: false } : null;
+		},
+		async move(path, uids, destination) {
+			const src = folder(path);
+			const dst = folder(destination);
+			const map = new Map<number, number>();
+			for (const u of uids) {
+				const m = src.mails.get(u);
+				if (!m) continue;
+				src.mails.delete(u);
+				map.set(u, dst.next);
+				dst.mails.set(dst.next++, m);
+			}
+			return map;
+		},
+		async createFolder(path) {
+			s.folders.set(path, { uidValidity: 1, next: 1, mails: new Map(), specialUse: null });
+			return path;
+		},
+		async renameFolder(path, newPath) {
+			for (const [p, f] of [...s.folders]) {
+				if (p === path || p.startsWith(`${path}/`)) {
+					s.folders.delete(p);
+					s.folders.set(newPath + p.slice(path.length), f);
+				}
+			}
+			return newPath;
+		},
+		async deleteFolder(path) {
+			s.folders.delete(path);
+		},
+		async close() {}
+	};
 }
 
 // --- API-Helfer ----------------------------------------------------------------------------------
@@ -101,9 +221,22 @@ async function data<T>(res: Response, status = 200): Promise<T> {
 const ctxOf = async (userId: string) => (await contextForUser(userId))!.ctx;
 const M = (who: string, path: string, init: Parameters<typeof api>[1] = {}) =>
 	api(`/modules/messages${path}`, { token: keys[who], ...init });
-const poll = async () => data<PollResult>(await M('admin', '/inbox/poll', { method: 'POST' }), 201);
-const list = async (who: string, mailbox: string) =>
-	data<InboxListResponse>(await M(who, `/inbox?mailbox=${encodeURIComponent(mailbox)}`));
+const poll = () => M('admin', '/inbox/poll', { method: 'POST' }).then((r) => data(r, 201));
+const list = async (key: string, folder = 'inbox', filter = 'all') =>
+	(
+		await data<InboxListResponse>(
+			await M('rita', `/inbox?mailbox=${encodeURIComponent(key)}&folder=${folder}&filter=${filter}`)
+		)
+	).items;
+const subjects = (items: InboxSummary[]) => items.map((i) => i.subject).sort();
+const box = async (key: string) =>
+	(await data<MailboxesResponse>(await M('rita', '/mailboxes'))).mailboxes.find(
+		(b) => b.key === key
+	)!;
+const folderId = async (key: string, name: string) =>
+	(await box(key)).folders.find((f) => f.name === name)?.id ?? null;
+const idOf = async (key: string, subject: string, folder = 'inbox', filter = 'all') =>
+	(await list(key, folder, filter)).find((i) => i.subject === subject)!.id;
 
 async function mkUser(name: string, roleId: string) {
 	const id = await createUser(admin, {
@@ -122,7 +255,6 @@ const imap = (host: string, extra: Record<string, unknown> = {}) => ({
 	secure: true,
 	user: 'lager@lager.test',
 	password: 'imap-geheim',
-	folder: 'INBOX',
 	...extra
 });
 const smtp = {
@@ -134,25 +266,21 @@ const smtp = {
 };
 
 let lager: ExtraMailbox;
+let srv: FakeServer;
+const logins: string[] = [];
 
 beforeAll(async () => {
 	setMailTransportForTests({ sendMail: async () => undefined });
+	setImapAccountForTests(async (cfg) => {
+		const s = servers[cfg.host];
+		if (!s || s.fail) throw new Error(`Anmeldung an ${cfg.host} abgelehnt`);
+		logins.push(`${cfg.host}:${cfg.password}`);
+		return fakeAccount(s);
+	});
+	// Verbindungstest nutzt die Catch-all-Hülle
 	setImapConnectorForTests(async (cfg) => {
-		const box = servers[cfg.host];
-		if (!box || box.fail) throw new Error(`Anmeldung an ${cfg.host} abgelehnt`);
-		logins.push(cfg);
-		return {
-			fetch: async () => [],
-			fetchNew: async (since, limit) => ({
-				uidValidity: box.uidValidity,
-				messages: box.mails
-					.filter((m) => m.uid > since)
-					.slice(0, limit)
-					.map((m) => ({ uid: m.uid, size: m.source.length, source: m.source, truncated: false }))
-			}),
-			move: async () => void moves++,
-			close: async () => undefined
-		};
+		if (!servers[cfg.host] || servers[cfg.host]!.fail) throw new Error('abgelehnt');
+		return { fetch: async () => [], move: async () => undefined, close: async () => undefined };
 	});
 	({ close } = await useTestDatabase());
 	registerCoreApi();
@@ -171,20 +299,37 @@ beforeAll(async () => {
 	await installFakeStorage(admin);
 	await setSettings(admin, { 'core.organization.email': 'stamm@pfadfinder.test' });
 	const perms = ['core.api.manage', 'messages.message.send'];
-	lesenRoleId = await createRole(admin, { name: 'Lagerteam', permissions: perms });
-	await mkUser('rita', lesenRoleId);
+	teamRoleId = await createRole(admin, { name: 'Lagerteam', permissions: perms });
+	await mkUser('rita', teamRoleId);
 	await mkUser('fred', await createRole(admin, { name: 'Andere', permissions: perms }));
-	servers['imap.lager.test'] = { uidValidity: 7, mails: [] };
+
+	srv = server('imap.lager.test', [
+		['Lager', null],
+		['Lager/Zelte', null],
+		['Junk', '\\Junk'],
+		['Trash', '\\Trash'],
+		['Sent', '\\Sent'],
+		['Drafts', '\\Drafts']
+	]);
+	mail(srv, 'INBOX', 'Anmeldung Herbstlager');
+	mail(srv, 'INBOX', 'Schon gelesen', true);
+	mail(srv, 'Lager', 'Packliste');
+	mail(srv, 'Lager/Zelte', 'Zeltplan');
+	mail(srv, 'Junk', 'Gewinnspiel');
+	mail(srv, 'Trash', 'Alt');
+	mail(srv, 'Sent', 'Unsere Antwort');
+	mail(srv, 'Drafts', 'Entwurf');
 });
 afterAll(async () => {
 	setMailTransportForTests(undefined);
+	setImapAccountForTests(undefined);
 	setImapConnectorForTests(undefined);
 	setSmtpVerifierForTests(undefined);
 	uninstallFakeStorage();
 	await close();
 });
 
-describe('Eigener Mailserver', () => {
+describe('Server → App', () => {
 	it('anlegen: Passwörter verschlüsselt, nie in der Antwort; Freigabe an eine Rolle', async () => {
 		lager = await data<ExtraMailbox>(
 			await M('admin', '/admin/mailboxes', {
@@ -192,18 +337,14 @@ describe('Eigener Mailserver', () => {
 				json: {
 					name: 'Lager',
 					address: 'lager@lager.test',
-					shares: [{ type: 'role', id: lesenRoleId, level: 'edit' }],
+					shares: [{ type: 'role', id: teamRoleId, level: 'edit' }],
 					imap: imap('imap.lager.test'),
 					smtp
 				}
 			}),
 			201
 		);
-		expect(lager.imap).toMatchObject({
-			host: 'imap.lager.test',
-			hasPassword: true,
-			folder: 'INBOX'
-		});
+		expect(lager.imap).toMatchObject({ host: 'imap.lager.test', hasPassword: true });
 		expect(lager.smtp).toMatchObject({ host: 'smtp.lager.test', hasPassword: true });
 		expect(JSON.stringify(lager)).not.toContain('geheim');
 		expect(lager.shares[0]).toMatchObject({ type: 'role', name: 'Lagerteam' });
@@ -213,35 +354,164 @@ describe('Eigener Mailserver', () => {
 		expect(String(row!.imap_password_enc)).not.toContain('imap-geheim');
 	});
 
-	it('Abruf: direkt ins Postfach, kein MOVE, zweiter Lauf importiert nichts doppelt', async () => {
-		mail('imap.lager.test', 'irgendwer@ganz-anders.test', 'Anmeldung Herbstlager');
-		mail('imap.lager.test', 'lager@lager.test', 'Frage zur Packliste');
+	it('erster Abgleich: alle Ordner, Sonderordner zugeordnet, Gelesen übernommen', async () => {
 		await poll();
-		expect(logins.at(-1)).toMatchObject({ host: 'imap.lager.test', password: 'imap-geheim' });
-		const inbox = await list('rita', lager.key);
-		expect(inbox.items.map((i) => i.subject).sort()).toEqual([
-			'Anmeldung Herbstlager',
-			'Frage zur Packliste'
-		]);
-		await poll();
-		expect((await list('rita', lager.key)).items).toHaveLength(2);
-		expect(moves).toBe(0);
-		// fremde Person ohne Freigabe → 404
+		expect(logins.at(-1)).toBe('imap.lager.test:imap-geheim');
+		const b = await box(lager.key);
+		const names = b.folders.map((f) => f.name).sort();
+		expect(names).toEqual(['Gesendet (Server)', 'Lager', 'Zelte']);
+		const zelte = b.folders.find((f) => f.name === 'Zelte')!;
+		expect(zelte.parentId).toBe(b.folders.find((f) => f.name === 'Lager')!.id);
+		const inbox = await list(lager.key);
+		expect(subjects(inbox)).toEqual(['Anmeldung Herbstlager', 'Schon gelesen']);
+		expect(inbox.find((i) => i.subject === 'Schon gelesen')!.read).toBe(true);
+		expect(inbox.find((i) => i.subject === 'Anmeldung Herbstlager')!.read).toBe(false);
+		expect(subjects(await list(lager.key, zelte.id))).toEqual(['Zeltplan']);
+		expect(subjects(await list(lager.key, 'inbox', 'spam'))).toEqual(['Gewinnspiel']);
+		expect(subjects(await list(lager.key, 'inbox', 'trash'))).toEqual(['Alt']);
+		expect(
+			subjects(await list(lager.key, (await folderId(lager.key, 'Gesendet (Server)'))!))
+		).toEqual(['Unsere Antwort']);
+		// Entwürfe bleiben draußen, fremde Person sieht nichts
+		expect(JSON.stringify(await list(lager.key, 'inbox', 'all'))).not.toContain('Entwurf');
 		expect((await M('fred', `/inbox?mailbox=${encodeURIComponent(lager.key)}`)).status).toBe(404);
-		const [after] = await data<ExtraMailbox[]>(await M('admin', '/admin/mailboxes'));
-		expect(after!.imap).toMatchObject({ status: 'ok' });
 	});
 
-	it('UIDVALIDITY-Wechsel: von vorn lesen, Doppelimport-Schutz greift', async () => {
-		const box = servers['imap.lager.test']!;
-		box.uidValidity = 8;
-		mail('imap.lager.test', 'lager@lager.test', 'Nach dem Umzug');
+	it('zweiter Abgleich: nichts doppelt, nichts neu heruntergeladen', async () => {
+		const calls = srv.sourceCalls;
 		await poll();
-		expect((await list('rita', lager.key)).items).toHaveLength(3);
+		expect(srv.sourceCalls).toBe(calls);
+		expect(await list(lager.key)).toHaveLength(2);
+		// Server vergibt die UIDs neu: Mails werden über die Message-ID wiedererkannt, nichts doppelt
+		srv.folders.get('INBOX')!.uidValidity = 2;
+		await poll();
+		expect(srv.sourceCalls).toBe(calls);
+		expect(await list(lager.key)).toHaveLength(2);
 	});
 
+	it('im Mailprogramm verschoben/gelöscht/neuer Ordner → App zieht nach, ohne neu zu laden', async () => {
+		serverMove(srv, 'Anmeldung Herbstlager', 'Lager');
+		const old = [...srv.folders.get('INBOX')!.mails.entries()].find(([, m]) =>
+			m.source.toString().includes('Schon gelesen')
+		)!;
+		srv.folders.get('INBOX')!.mails.delete(old[0]);
+		srv.folders.set('Archiv', { uidValidity: 1, next: 1, mails: new Map(), specialUse: null });
+		mail(srv, 'Archiv', 'Archivierte Mail');
+		const calls = srv.sourceCalls;
+		await poll();
+		expect(srv.sourceCalls).toBe(calls + 1); // nur die neue Mail
+		const lagerId = (await folderId(lager.key, 'Lager'))!;
+		expect(subjects(await list(lager.key, lagerId))).toEqual([
+			'Anmeldung Herbstlager',
+			'Packliste'
+		]);
+		expect(subjects(await list(lager.key, 'inbox', 'trash'))).toEqual(['Alt', 'Schon gelesen']);
+		expect(subjects(await list(lager.key, (await folderId(lager.key, 'Archiv'))!))).toEqual([
+			'Archivierte Mail'
+		]);
+		// Ordner auf dem Server gelöscht → in der App weg
+		srv.folders.delete('Archiv');
+		await poll();
+		expect(await folderId(lager.key, 'Archiv')).toBeNull();
+	});
+});
+
+describe('App → Server', () => {
+	it('verschieben, Papierkorb, wiederherstellen, Spam, kein Spam', async () => {
+		const lagerId = (await folderId(lager.key, 'Lager'))!;
+		const id = await idOf(lager.key, 'Packliste', lagerId);
+		await data(
+			await M('rita', '/inbox/move', { method: 'POST', json: { ids: [id], folderId: null } }),
+			201
+		);
+		expect(whereIs(srv, 'Packliste')).toBe('INBOX');
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'delete' } }),
+			201
+		);
+		expect(whereIs(srv, 'Packliste')).toBe('Trash');
+		await data(
+			await M('rita', '/inbox/bulk', { method: 'POST', json: { ids: [id], action: 'restore' } }),
+			201
+		);
+		expect(whereIs(srv, 'Packliste')).toBe('INBOX');
+		await data(
+			await M('rita', '/inbox/spam', {
+				method: 'POST',
+				json: { ids: [id], spam: true, remember: false }
+			}),
+			201
+		);
+		expect(whereIs(srv, 'Packliste')).toBe('Junk');
+		await data(
+			await M('rita', '/inbox/spam', {
+				method: 'POST',
+				json: { ids: [id], spam: false, remember: false }
+			}),
+			201
+		);
+		expect(whereIs(srv, 'Packliste')).toBe('INBOX');
+		// der nächste Abgleich lädt nichts neu und lässt alles, wo es ist
+		const calls = srv.sourceCalls;
+		await poll();
+		expect(srv.sourceCalls).toBe(calls);
+		expect(subjects(await list(lager.key))).toContain('Packliste');
+	});
+
+	it('Ordner anlegen, umbenennen, löschen (Mails landen im Posteingang)', async () => {
+		const created = await data<{ id: string }>(
+			await M('rita', '/folders', {
+				method: 'POST',
+				json: { mailbox: lager.key, parentId: null, name: 'Fotos' }
+			}),
+			201
+		);
+		expect(srv.folders.has('Fotos')).toBe(true);
+		const sub = await data<{ id: string }>(
+			await M('rita', '/folders', {
+				method: 'POST',
+				json: { mailbox: lager.key, parentId: created.id, name: 'Tag 1' }
+			}),
+			201
+		);
+		expect(srv.folders.has('Fotos/Tag 1')).toBe(true);
+		const id = await idOf(lager.key, 'Packliste');
+		await data(
+			await M('rita', '/inbox/move', { method: 'POST', json: { ids: [id], folderId: sub.id } }),
+			201
+		);
+		expect(whereIs(srv, 'Packliste')).toBe('Fotos/Tag 1');
+		await data(
+			await M('rita', `/folders/${created.id}`, { method: 'PATCH', json: { name: 'Bilder' } })
+		);
+		expect(srv.folders.has('Bilder/Tag 1')).toBe(true);
+		expect(srv.folders.has('Fotos')).toBe(false);
+		await poll(); // Umbenennen ändert UIDs nicht – nichts verschwindet
+		expect(subjects(await list(lager.key, sub.id))).toEqual(['Packliste']);
+		await data(await M('rita', `/folders/${created.id}`, { method: 'DELETE' }));
+		expect(srv.folders.has('Bilder')).toBe(false);
+		expect(whereIs(srv, 'Packliste')).toBe('INBOX');
+		await poll();
+		expect(subjects(await list(lager.key))).toContain('Packliste');
+	});
+
+	it('Server nicht erreichbar: 503, in der App ändert sich nichts', async () => {
+		const id = await idOf(lager.key, 'Packliste');
+		srv.fail = true;
+		const res = await M('rita', '/inbox/bulk', {
+			method: 'POST',
+			json: { ids: [id], action: 'delete' }
+		});
+		expect(res.status).toBe(503);
+		srv.fail = false;
+		expect(subjects(await list(lager.key))).toContain('Packliste');
+		expect(whereIs(srv, 'Packliste')).toBe('INBOX');
+	});
+});
+
+describe('Verwaltung und Versand', () => {
 	it('kaputter Server: Status „error“, andere Postfächer laufen weiter', async () => {
-		servers['imap.kaputt.test'] = { uidValidity: 1, mails: [], fail: true };
+		server('imap.kaputt.test').fail = true;
 		const kaputt = await data<ExtraMailbox>(
 			await M('admin', '/admin/mailboxes', {
 				method: 'POST',
@@ -249,11 +519,12 @@ describe('Eigener Mailserver', () => {
 			}),
 			201
 		);
-		mail('imap.lager.test', 'lager@lager.test', 'Trotzdem da');
+		mail(srv, 'INBOX', 'Trotzdem da');
 		await poll();
-		expect((await list('rita', lager.key)).items).toHaveLength(4);
-		const all = await data<ExtraMailbox[]>(await M('admin', '/admin/mailboxes'));
-		const k = all.find((m) => m.id === kaputt.id)!;
+		expect(subjects(await list(lager.key))).toContain('Trotzdem da');
+		const k = (await data<ExtraMailbox[]>(await M('admin', '/admin/mailboxes'))).find(
+			(m) => m.id === kaputt.id
+		)!;
 		expect(k.imap).toMatchObject({ status: 'error' });
 		expect(k.imap!.message).toContain('abgelehnt');
 		expect(k.imap!.message).not.toContain('imap-geheim');
@@ -283,6 +554,21 @@ describe('Eigener Mailserver', () => {
 		spy.mockRestore();
 	});
 
+	it('Verbindungstest meldet IMAP und SMTP getrennt, ohne Zugangsdaten', async () => {
+		setSmtpVerifierForTests(async () => {
+			throw new Error('535 Authentication failed');
+		});
+		const result = await data<MailboxServerTest>(
+			await M('admin', `/admin/mailboxes/${lager.id}/test`, { method: 'POST' }),
+			201
+		);
+		expect(result.imap).toMatchObject({ ok: true });
+		expect(result.smtp).toMatchObject({ ok: false, message: '535 Authentication failed' });
+		expect((await M('rita', `/admin/mailboxes/${lager.id}/test`, { method: 'POST' })).status).toBe(
+			403
+		);
+	});
+
 	it('ändern: leeres Passwort behält es, neuer Server verwirft es; null entfernt', async () => {
 		const same = await data<ExtraMailbox>(
 			await M('admin', `/admin/mailboxes/${lager.id}`, {
@@ -299,33 +585,9 @@ describe('Eigener Mailserver', () => {
 		);
 		expect(moved.imap).toMatchObject({ host: 'imap.neu.test', hasPassword: false, status: null });
 		const removed = await data<ExtraMailbox>(
-			await M('admin', `/admin/mailboxes/${lager.id}`, {
-				method: 'PATCH',
-				json: { smtp: null }
-			})
+			await M('admin', `/admin/mailboxes/${lager.id}`, { method: 'PATCH', json: { smtp: null } })
 		);
 		expect(removed.smtp).toBeNull();
 		expect(removed.imap).not.toBeNull();
-	});
-
-	it('Verbindungstest meldet IMAP und SMTP getrennt, ohne Zugangsdaten', async () => {
-		const box = await data<ExtraMailbox>(
-			await M('admin', `/admin/mailboxes/${lager.id}`, {
-				method: 'PATCH',
-				json: { imap: imap('imap.lager.test'), smtp }
-			})
-		);
-		setSmtpVerifierForTests(async () => {
-			throw new Error('535 Authentication failed');
-		});
-		const result = await data<MailboxServerTest>(
-			await M('admin', `/admin/mailboxes/${box.id}/test`, { method: 'POST' }),
-			201
-		);
-		expect(result.imap).toMatchObject({ ok: true });
-		expect(result.smtp).toMatchObject({ ok: false, message: '535 Authentication failed' });
-		expect((await M('rita', `/admin/mailboxes/${box.id}/test`, { method: 'POST' })).status).toBe(
-			403
-		);
 	});
 });
