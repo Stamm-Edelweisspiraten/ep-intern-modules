@@ -118,6 +118,13 @@ export async function unreadTotal(ctx: RequestContext): Promise<number> {
 	return total;
 }
 
+async function hasOwnImapMailboxes(): Promise<boolean> {
+	const rows = await mdb().transaction((tx) =>
+		rowsOf(tx, sql`SELECT 1 FROM extra_mailboxes WHERE imap_host IS NOT NULL LIMIT 1`)
+	);
+	return rows.length > 0;
+}
+
 export async function listMailboxes(ctx: RequestContext): Promise<MailboxesResponse> {
 	const boxes = await accessibleMailboxes(ctx);
 	const keys = boxes.map((b) => b.key);
@@ -148,7 +155,8 @@ export async function listMailboxes(ctx: RequestContext): Promise<MailboxesRespo
 				b.key === UNASSIGNED ? (unread.get(b.key) ?? 0) : (stats.inboxUnread.get(b.key) ?? 0),
 			spamCount: stats.spam.get(b.key) ?? 0
 		})),
-		enabled: cfg.enabled,
+		// Posteingang aktiv: Catch-all an oder mindestens ein Postfach mit eigenem IMAP-Server
+		enabled: cfg.enabled || (await hasOwnImapMailboxes()),
 		canManage,
 		lastPoll
 	};

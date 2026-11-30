@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PlugZap from '@lucide/svelte/icons/plug-zap';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import type { ShareCandidate, ShareEntry } from '$lib/components/layout';
@@ -14,11 +15,14 @@
 		EXTRA_SHARE_LEVEL_LABELS,
 		EXTRA_SHARE_LEVELS,
 		type ExtraMailbox,
+		type ExtraMailboxServer,
 		extraMailboxInput,
 		MAX_EXTRA_DESCRIPTION,
-		MAX_EXTRA_NAME
+		MAX_EXTRA_NAME,
+		type MailboxServerTest
 	} from '../schemas';
-	import { BASE, errorText } from './helpers';
+	import { BASE, errorText, type ServerForm } from './helpers';
+	import MailServerFields from './MailServerFields.svelte';
 
 	let {
 		open = $bindable(false),
@@ -39,13 +43,42 @@
 		name: 'extra-mailbox-name',
 		address: 'extra-mailbox-address',
 		description: 'extra-mailbox-description',
-		shares: 'extra-mailbox-shares'
+		shares: 'extra-mailbox-shares',
+		imap: 'extra-mailbox-imap-server',
+		smtp: 'extra-mailbox-smtp-server'
 	};
+
+	function serverForm(kind: 'imap' | 'smtp', s: (ExtraMailboxServer & { folder?: string }) | null) {
+		return {
+			enabled: !!s,
+			host: s?.host ?? '',
+			port: String(s?.port ?? (kind === 'imap' ? 993 : 587)),
+			secure: s?.secure ?? kind === 'imap',
+			user: s?.user ?? '',
+			password: '',
+			folder: s?.folder ?? 'INBOX'
+		} satisfies ServerForm;
+	}
+	function serverPayload(kind: 'imap' | 'smtp', f: ServerForm) {
+		if (!f.enabled) return null;
+		const base = {
+			host: f.host.trim(),
+			port: f.port,
+			secure: f.secure,
+			user: f.user.trim(),
+			...(f.password ? { password: f.password } : {})
+		};
+		return kind === 'imap' ? { ...base, folder: f.folder.trim() } : base;
+	}
 
 	let name = $state('');
 	let address = $state('');
 	let description = $state('');
 	let shares = $state<ShareEntry[]>([]);
+	let imap = $state<ServerForm>(serverForm('imap', null));
+	let smtp = $state<ServerForm>(serverForm('smtp', null));
+	let testing = $state(false);
+	let testResult = $state<MailboxServerTest | null>(null);
 	let fieldErrors = $state<Record<string, string>>({});
 	let formError = $state<string | null>(null);
 	let busy = $state(false);
@@ -67,6 +100,9 @@
 					image: s.image ?? null,
 					level: s.level
 				}));
+				imap = serverForm('imap', mailbox?.imap ?? null);
+				smtp = serverForm('smtp', mailbox?.smtp ?? null);
+				testResult = null;
 				fieldErrors = {};
 				formError = null;
 				busy = false;
@@ -138,8 +174,26 @@
 		if (first) document.getElementById(ids[first])?.focus();
 	}
 
+	let testAfterSave = false;
+
+	async function runTest(id: string) {
+		testing = true;
+		testResult = null;
+		try {
+			testResult = await apiFetch<MailboxServerTest>(`${BASE}/admin/mailboxes/${id}/test`, {
+				method: 'POST'
+			});
+		} catch (err) {
+			toast.error(errorText(err, 'Test fehlgeschlagen'));
+		} finally {
+			testing = false;
+		}
+	}
+
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
+		const submitter = e.submitter as HTMLButtonElement | null;
+		testAfterSave = submitter?.value === 'test';
 		if (busy) return;
 		fieldErrors = {};
 		formError = null;
@@ -147,7 +201,9 @@
 			name,
 			address,
 			description,
-			shares: shares.map((s) => ({ type: s.type ?? 'user', id: s.userId, level: s.level }))
+			shares: shares.map((s) => ({ type: s.type ?? 'user', id: s.userId, level: s.level })),
+			imap: serverPayload('imap', imap),
+			smtp: serverPayload('smtp', smtp)
 		};
 		const parsed = extraMailboxInput.safeParse(payload);
 		if (!parsed.success) {
@@ -166,8 +222,16 @@
 						body: JSON.stringify(parsed.data)
 					});
 			toast.success(mailbox ? 'Postfach gespeichert' : 'Postfach angelegt');
-			open = false;
 			onsaved(saved);
+			if (testAfterSave && (saved.imap || saved.smtp)) {
+				// bleibt offen und zeigt das Ergebnis des Tests
+				mailbox = saved;
+				imap.password = '';
+				smtp.password = '';
+				await runTest(saved.id);
+			} else {
+				open = false;
+			}
 		} catch (err) {
 			if (err instanceof ApiClientError && err.status === 409) {
 				fieldErrors = { address: err.message };
@@ -184,7 +248,7 @@
 </script>
 
 <Dialog.Root bind:open>
-	<Dialog.Content class="sm:max-w-xl">
+	<Dialog.Content class="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
 		<Dialog.Header>
 			<Dialog.Title>{mailbox ? 'Postfach bearbeiten' : 'Postfach anlegen'}</Dialog.Title>
 			<Dialog.Description>
@@ -205,7 +269,9 @@
 				label="E-Mail-Adresse"
 				id={ids.address}
 				error={fieldErrors.address}
-				hint="Muss beim Mailserver im Catch-all-Postfach ankommen."
+				hint={imap.enabled
+					? 'Absenderadresse beim Senden aus diesem Postfach.'
+					: 'Muss beim Mailserver im Catch-all-Postfach ankommen.'}
 				required
 			>
 				<Input
@@ -225,12 +291,41 @@
 					rows={2}
 				/>
 			</FormField>
+			<MailServerFields
+				kind="imap"
+				bind:value={imap}
+				hasPassword={!!mailbox?.imap?.hasPassword}
+				error={fieldErrors.imap}
+			/>
+			<MailServerFields
+				kind="smtp"
+				bind:value={smtp}
+				hasPassword={!!mailbox?.smtp?.hasPassword}
+				error={fieldErrors.smtp}
+			/>
+			{#if testResult}
+				<div class="space-y-1 rounded-md bg-muted p-3 text-sm" role="status">
+					{#each [
+						['IMAP', testResult.imap],
+						['SMTP', testResult.smtp]
+					] as const as [label, r] (label)}
+						{#if r}
+							<p class={r.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-destructive'}>
+								<span class="font-medium">{label}:</span>
+								{r.ok ? '✓' : '✕'}
+								{r.message}
+							</p>
+						{/if}
+					{/each}
+				</div>
+			{/if}
 			<section class="space-y-2" aria-labelledby="extra-mailbox-shares-heading">
 				<h3 id="extra-mailbox-shares-heading" class="font-semibold">Zugriff</h3>
 				<p class="text-xs text-muted-foreground">
 					„Lesen“ zeigt das Postfach im Posteingang, „Lesen und senden“ erlaubt zusätzlich diese
 					Adresse als Absender. Gruppen wirken über die verknüpften Konten ihrer Mitglieder und
-					Leitungen. Zugriff bekommen nur Konten mit dem Recht „Nachrichten senden“.
+					Leitungen, Rollen über alle Konten mit der Rolle. Zugriff bekommen nur Konten mit dem
+					Recht „Nachrichten senden“.
 				</p>
 				<div
 					id={ids.shares}
@@ -241,7 +336,7 @@
 						{shares}
 						levels={LEVELS}
 						defaultLevel="read"
-						placeholder="Gruppe, Mitglied oder Benutzer*in suchen …"
+						placeholder="Gruppe, Rolle, Mitglied oder Benutzer*in suchen …"
 						searchLabel="Freigabe suchen"
 						emptyResultText="Keine passenden Einträge"
 						search={searchPrincipals}
@@ -261,6 +356,12 @@
 				<Button type="button" variant="outline" onclick={() => (open = false)} disabled={busy}>
 					Abbrechen
 				</Button>
+				{#if imap.enabled || smtp.enabled}
+					<Button type="submit" variant="outline" value="test" disabled={busy || testing}>
+						<PlugZap class="size-4" aria-hidden="true" />
+						{testing ? 'Prüft …' : 'Speichern und testen'}
+					</Button>
+				{/if}
 				<Button type="submit" disabled={busy}>
 					{busy ? 'Speichert …' : mailbox ? 'Speichern' : 'Anlegen'}
 				</Button>

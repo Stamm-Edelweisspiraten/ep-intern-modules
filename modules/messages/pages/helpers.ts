@@ -50,3 +50,39 @@ export function formatDateTime(iso: string | null | undefined): string {
 		minute: '2-digit'
 	});
 }
+
+/** Formularwerte der Zugangsdaten eines Mailservers (`MailServerFields`) */
+export interface ServerForm {
+	enabled: boolean;
+	host: string;
+	port: string;
+	secure: boolean;
+	user: string;
+	/** leer = gespeichertes Passwort behalten */
+	password: string;
+	folder: string;
+}
+
+/** Kurzes Datum für die Mailliste: heute die Uhrzeit, dieses Jahr „12. Nov.“, sonst „12.11.24“ */
+export function formatShortDate(iso: string, now = new Date()): string {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	if (d.toDateString() === now.toDateString()) {
+		return d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+	}
+	if (d.getFullYear() === now.getFullYear()) {
+		return d.toLocaleDateString('de-DE', { day: 'numeric', month: 'short' });
+	}
+	return d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: '2-digit' });
+}
+
+/** Initialen für den Avatar der Mailliste */
+export function initialsOf(name: string): string {
+	const parts = name
+		.replace(/@.*$/, '')
+		.split(/[\s._-]+/)
+		.filter(Boolean);
+	return (
+		(parts[0]?.[0] ?? '?') + (parts.length > 1 ? (parts.at(-1)?.[0] ?? '') : '')
+	).toUpperCase();
+}

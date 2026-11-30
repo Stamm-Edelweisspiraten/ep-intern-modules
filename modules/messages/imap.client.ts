@@ -4,6 +4,7 @@
  * Tests ersetzen die Verbindung über `setImapConnectorForTests`.
  */
 import { ImapFlow } from 'imapflow';
+import nodemailer from 'nodemailer';
 
 export interface ImapConfig {
 	host: string;
@@ -29,6 +30,16 @@ export interface ImapMessage {
 export interface ImapSession {
 	/** Höchstens `limit` Nachrichten des Eingangsordners (älteste zuerst) */
 	fetch(limit: number, maxBytes: number): Promise<ImapMessage[]>;
+	/**
+	 * Nachrichten mit UID > `sinceUid` (älteste zuerst, höchstens `limit`), ohne etwas zu verändern – für
+	 * Postfächer mit eigenem Server, deren Mails auf dem Server bleiben. `uidValidity` ändert sich, wenn der
+	 * Server die UIDs neu vergibt (dann von vorn lesen).
+	 */
+	fetchNew(
+		sinceUid: number,
+		limit: number,
+		maxBytes: number
+	): Promise<{ uidValidity: number; messages: ImapMessage[] }>;
 	/** Nachrichten (UIDs) in den Ablageordner verschieben */
 	move(uids: number[]): Promise<void>;
 	close(): Promise<void>;
@@ -63,27 +74,41 @@ async function connectImapFlow(config: ImapConfig): Promise<ImapSession> {
 		throw e;
 	}
 	let folderReady = false;
+	async function load(uids: number[], maxBytes: number): Promise<ImapMessage[]> {
+		const out: ImapMessage[] = [];
+		for (const uid of uids) {
+			const meta = await client.fetchOne(String(uid), { uid: true, size: true }, { uid: true });
+			if (!meta) continue;
+			const size = meta.size ?? 0;
+			const truncated = size > maxBytes;
+			const msg = await client.fetchOne(
+				String(uid),
+				{ uid: true, source: truncated ? { start: 0, maxLength: HEAD_BYTES } : true },
+				{ uid: true }
+			);
+			// fetchOne liefert `false`/`undefined`, wenn die Nachricht fehlt
+			const source = msg ? msg.source : undefined;
+			if (!source) continue;
+			out.push({ uid, size, source, truncated });
+		}
+		return out;
+	}
 	return {
 		async fetch(limit, maxBytes) {
 			const found = await client.search({ all: true }, { uid: true });
 			const uids = (Array.isArray(found) ? found : []).sort((a, b) => a - b).slice(0, limit);
-			const out: ImapMessage[] = [];
-			for (const uid of uids) {
-				const meta = await client.fetchOne(String(uid), { uid: true, size: true }, { uid: true });
-				if (!meta) continue;
-				const size = meta.size ?? 0;
-				const truncated = size > maxBytes;
-				const msg = await client.fetchOne(
-					String(uid),
-					{ uid: true, source: truncated ? { start: 0, maxLength: HEAD_BYTES } : true },
-					{ uid: true }
-				);
-				// fetchOne liefert `false`/`undefined`, wenn die Nachricht fehlt
-				const source = msg ? msg.source : undefined;
-				if (!source) continue;
-				out.push({ uid, size, source, truncated });
-			}
-			return out;
+			return load(uids, maxBytes);
+		},
+		async fetchNew(sinceUid, limit, maxBytes) {
+			const box = client.mailbox;
+			const uidValidity = Number(box ? box.uidValidity : 0);
+			const found = await client.search({ uid: `${sinceUid + 1}:*` }, { uid: true });
+			// `n:*` liefert immer mindestens die letzte Nachricht, auch wenn ihre UID kleiner ist
+			const uids = (Array.isArray(found) ? found : [])
+				.filter((u) => u > sinceUid)
+				.sort((a, b) => a - b)
+				.slice(0, limit);
+			return { uidValidity, messages: await load(uids, maxBytes) };
 		},
 		async move(uids) {
 			if (!uids.length) return;
@@ -112,4 +137,45 @@ export function setImapConnectorForTests(fn: ImapConnector | undefined): void {
 
 export function openImap(config: ImapConfig): Promise<ImapSession> {
 	return (testConnector ?? connectImapFlow)(config);
+}
+
+/** SMTP-Zugangsdaten eines Postfachs (wie `core.mail.sendMessage({ smtp })`) */
+export interface SmtpConfig {
+	host: string;
+	port: number;
+	secure: boolean;
+	user: string;
+	password: string;
+}
+
+export type SmtpVerifier = (config: SmtpConfig) => Promise<void>;
+
+/** Anmeldung am SMTP-Server prüfen, ohne etwas zu senden (gleiche TLS-Regeln wie der Core) */
+async function verifyNodemailer(config: SmtpConfig): Promise<void> {
+	const secure = config.secure || config.port === 465;
+	const t = nodemailer.createTransport({
+		host: config.host,
+		port: config.port,
+		secure,
+		requireTLS: !secure && !!config.user,
+		auth: config.user ? { user: config.user, pass: config.password } : undefined,
+		connectionTimeout: 15_000,
+		greetingTimeout: 15_000,
+		socketTimeout: 20_000
+	});
+	try {
+		await t.verify();
+	} finally {
+		t.close();
+	}
+}
+
+let testVerifier: SmtpVerifier | undefined;
+/** Nur für Tests: SMTP-Prüfung ersetzen (`undefined` = echt) */
+export function setSmtpVerifierForTests(fn: SmtpVerifier | undefined): void {
+	testVerifier = fn;
+}
+
+export function verifySmtp(config: SmtpConfig): Promise<void> {
+	return (testVerifier ?? verifyNodemailer)(config);
 }

@@ -690,7 +690,7 @@ export interface PollResult {
 // --- Zusätzliche Postfächer und Weiterleitungen (Verwaltung) ---------------------------------
 
 /** Freigabe-Typen zusätzlicher Postfächer (Gruppe = alle verknüpften Konten der Gruppe) */
-export const EXTRA_SHARE_TYPES = ['group', 'member', 'user'] as const;
+export const EXTRA_SHARE_TYPES = ['group', 'member', 'user', 'role'] as const;
 export type ExtraShareType = (typeof EXTRA_SHARE_TYPES)[number];
 /** `read` = lesen, `edit` = lesen und als Absender verwenden */
 export const EXTRA_SHARE_LEVELS = ['read', 'edit'] as const;
@@ -706,7 +706,7 @@ export const MAX_EXTRA_NAME = 100;
 export const MAX_EXTRA_DESCRIPTION = 500;
 
 const extraShare = z.object({
-	type: z.enum(EXTRA_SHARE_TYPES, 'Bitte Benutzer*in, Mitglied oder Gruppe wählen'),
+	type: z.enum(EXTRA_SHARE_TYPES, 'Bitte Benutzer*in, Mitglied, Gruppe oder Rolle wählen'),
 	id: z.string().trim().min(1).max(200),
 	level: z.enum(EXTRA_SHARE_LEVELS, 'Bitte „Lesen“ oder „Lesen und senden“ wählen')
 });
@@ -731,12 +731,53 @@ const extraDescription = z
 	.transform((v) => v || null)
 	.nullable();
 
+/** Hostname ohne Protokoll/Port */
+const serverHost = z
+	.string()
+	.trim()
+	.min(1, 'Bitte den Server eingeben')
+	.max(253)
+	.regex(/^[a-zA-Z0-9.-]+$/, 'Bitte nur den Hostnamen eingeben (ohne Protokoll)');
+
+/**
+ * Zugangsdaten eines eigenen Mailservers. `password` leer/fehlend = gespeichertes behalten
+ * (verfällt, wenn sich Server, Port oder Benutzer ändern).
+ */
+const serverFields = {
+	host: serverHost,
+	port: z.coerce.number().int().min(1).max(65535),
+	secure: z.boolean(),
+	user: z.string().trim().max(254).default(''),
+	password: z.string().max(500).optional()
+};
+export const imapServerInput = z
+	.object({
+		...serverFields,
+		user: z.string().trim().min(1, 'Bitte den Benutzer eingeben').max(254),
+		folder: z
+			.string()
+			.trim()
+			.max(100)
+			// biome-ignore lint/suspicious/noControlCharactersInRegex: Steuerzeichen werden bewusst erkannt
+			.regex(/^[^\u0000-\u001f\u007f*%"\\]*$/, 'Ungültiger Ordnername')
+			.default('INBOX')
+			.transform((v) => v || 'INBOX')
+	})
+	.strict();
+export type ImapServerInput = z.infer<typeof imapServerInput>;
+export const smtpServerInput = z.object(serverFields).strict();
+export type SmtpServerInput = z.infer<typeof smtpServerInput>;
+
 export const extraMailboxInput = z
 	.object({
 		name: extraName,
 		address: emailAddress,
 		description: extraDescription.optional().default(null),
-		shares: extraShares.default([])
+		shares: extraShares.default([]),
+		/** eigener IMAP-Abruf (`null` = Catch-all) */
+		imap: imapServerInput.nullable().optional().default(null),
+		/** eigener SMTP-Versand (`null` = Mailserver des Stamms) */
+		smtp: smtpServerInput.nullable().optional().default(null)
 	})
 	.strict();
 export type ExtraMailboxInput = z.infer<typeof extraMailboxInput>;
@@ -746,7 +787,10 @@ export const extraMailboxUpdateInput = z
 		name: extraName.optional(),
 		address: emailAddress.optional(),
 		description: extraDescription.optional(),
-		shares: extraShares.optional()
+		shares: extraShares.optional(),
+		/** `null` = entfernen, fehlt = unverändert */
+		imap: imapServerInput.nullable().optional(),
+		smtp: smtpServerInput.nullable().optional()
 	})
 	.strict();
 export type ExtraMailboxUpdateInput = z.infer<typeof extraMailboxUpdateInput>;
@@ -790,6 +834,32 @@ export interface ExtraMailbox {
 	/** Mails im Postfach (ohne Papierkorb) */
 	messages: number;
 	createdAt: string;
+	/** eigener IMAP-Abruf (ohne Passwort), `null` = Catch-all */
+	imap: ExtraMailboxImap | null;
+	/** eigener SMTP-Versand (ohne Passwort), `null` = Mailserver des Stamms */
+	smtp: ExtraMailboxServer | null;
+}
+
+export interface ExtraMailboxServer {
+	host: string;
+	port: number;
+	secure: boolean;
+	user: string;
+	/** Passwort gespeichert (wird nie ausgeliefert) */
+	hasPassword: boolean;
+}
+
+export interface ExtraMailboxImap extends ExtraMailboxServer {
+	folder: string;
+	/** letzter Abruf */
+	lastAt: string | null;
+	status: 'ok' | 'error' | null;
+	message: string | null;
+}
+
+export interface MailboxServerTest {
+	imap: { ok: boolean; message: string } | null;
+	smtp: { ok: boolean; message: string } | null;
 }
 
 /** Ziel einer Weiterleitung (alle Postfächer aus dem Verzeichnis, ohne Weiterleitungen) */

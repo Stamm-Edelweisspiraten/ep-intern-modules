@@ -20,6 +20,7 @@ import {
 	toIso,
 	userLabel
 } from '$lib/sdk/server';
+import { smtpForSender } from './extra-mailbox.service';
 import { htmlToText, plainDocument, sanitizeBody } from './html';
 import { loadInboxConfig } from './inbound.service';
 import { forwardAttachments, loadInboxRow, sentViaAccessibleMailbox } from './inbox.service';
@@ -226,7 +227,10 @@ export async function createMessage(
 	const inboxOn = (await loadInboxConfig()).enabled;
 	const replyTo =
 		input.replyTo ??
-		(inboxOn || settings.replyTo === 'sender' ? sender.address : await accountEmail(ctx));
+		// Zusatzpostfächer bekommen Antworten immer selbst (eigener IMAP-Server oder Catch-all)
+		(inboxOn || sender.kind === 'extra' || settings.replyTo === 'sender'
+			? sender.address
+			: await accountEmail(ctx));
 
 	const id = crypto.randomUUID();
 	const mailboxKey = mailboxKeyForSender(sender.key, ctx.userId);
@@ -477,6 +481,9 @@ async function deliver(ctx: RequestContext, id: string): Promise<void> {
 			? { references: String(m.references_list).split(/\s+/).filter(Boolean) }
 			: {})
 	};
+	// Zusatzpostfach mit eigenem SMTP-Server: darüber senden (sonst Mailserver des Stamms)
+	const smtp = await smtpForSender(m.mailbox_key == null ? null : String(m.mailbox_key));
+	const mail = smtp ? { ...base, smtp } : base;
 	// Eigene Message-ID je Empfänger (Domain der Absenderadresse): Antworten lassen sich so zuordnen
 	const domain = String(m.sender_address).split('@').pop() || 'localhost';
 
@@ -490,7 +497,7 @@ async function deliver(ctx: RequestContext, id: string): Promise<void> {
 				batch.slice(i, i + CONCURRENCY).map(async (r) => {
 					try {
 						const messageId = `<${crypto.randomUUID()}@${domain}>`;
-						const result = await core.mail.sendMessage({ ...base, to: r.address, messageId });
+						const result = await core.mail.sendMessage({ ...mail, to: r.address, messageId });
 						await markRecipient(r.id, true, undefined, result.messageId ?? messageId);
 					} catch (e) {
 						await markRecipient(r.id, false, errorText(e));

@@ -166,6 +166,7 @@ const markSpam = (who: string, ids: string[], spam: boolean, remember = true) =>
 beforeAll(async () => {
 	setMailTransportForTests({ sendMail: async (m) => void mails.push(m) });
 	setImapConnectorForTests(async () => ({
+		fetchNew: async () => ({ uidValidity: 1, messages: [] }),
 		fetch: async (limit) =>
 			imapBox
 				.slice(0, limit)
