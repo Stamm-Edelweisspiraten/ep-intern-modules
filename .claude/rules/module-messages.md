@@ -373,8 +373,8 @@ Nutzerwunsch: Design und Bedienung eng an einer Referenz-Mail-App (Screenshots),
   ≤ 100); GET `/inbox/:id/sender` (Kontaktspalte: Absender, „Extern“, letzte 5 Mails aus den eigenen Postfächern). `InboxSummary` mit `archived`,
   `starred`, `snoozedUntil`, `categoryId`, `external` (Absender-Domain nicht unter den Postfach-Adressen, `messages.domain`, Stamm-Domain);
   `MailboxesResponse` mit `categories`, `canEditCategories`, `drafts`.
-- **IMAP**: `\Archive` des Servers = Archiv der App (Archivieren/Zurückholen verschiebt dort, Abgleich setzt `archived_at`); Stern wird **nicht** als
-  `\Flagged` gespiegelt.
+- **IMAP**: `\Archive` des Servers = Archiv der App (Archivieren/Zurückholen verschiebt dort, Abgleich setzt `archived_at`); Stern = `\Flagged`
+  (siehe unten).
 - **Oberfläche**: linke Spalte flach – „Neue Mail“ (heller Knopf), Alle Posteingänge · Posteingang · Entwürfe · Gesendet · Archiv · Spam · Papierkorb (mit
   Zählern), „Postfächer“ (Adresse, Punkt = gewählt), „Eigene Ordner“ (+, `MailboxTree` mit `flat`), „Kategorien“ (Stift → `CategoriesDialog`); Werkzeuge
   als Symbole unten. Liste: Sortieren, Zeit in Monospace, Stern, Badges „Extern“ und Kategorie, Wiedervorlage-Symbol; Entwürfe als eigene Liste.
@@ -386,7 +386,7 @@ Nutzerwunsch: Design und Bedienung eng an einer Referenz-Mail-App (Screenshots),
 - **Datenschutz**: `onUserDeleted` löscht die Entwürfe; `subjectExport` enthält `drafts` (Betreff, Zeit).
 - **Tests**: `messages-mailbox-servers.test.ts` (Archiv inkl. IMAP, Stern, Wiedervorlage, Kategorien inkl. Recht, Extern, alle Posteingänge,
   Kontaktspalte, Entwürfe nur eigene). E2E `messages.spec.ts` an das neue Formular angepasst (nicht gelaufen, Playwright lokal unter Windows defekt).
-- **Offen**: Termin/Anrufen in der Kontaktspalte (keine Daten), Vorschaubilder für Anhänge, Stern ↔ `\Flagged`, Entwurfs-Anhänge, Suche über alle
+- **Offen**: Termin/Anrufen in der Kontaktspalte (keine Daten), Vorschaubilder für Anhänge, Entwurfs-Anhänge, Suche über alle
   Postfächer im Volltext.
 
 
