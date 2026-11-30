@@ -17,6 +17,7 @@ import m0004 from './migrations/0004_inbox_folders.sql?raw';
 import m0005 from './migrations/0005_spam.sql?raw';
 import m0006 from './migrations/0006_extra_mailboxes.sql?raw';
 import m0007 from './migrations/0007_mailbox_servers.sql?raw';
+import m0008 from './migrations/0008_mailbox_sync.sql?raw';
 import { onMemberDeleted, onUserDeleted, subjectExport } from './privacy';
 import {
 	INBOX_RETENTION_DEFAULT,
@@ -104,7 +105,8 @@ export default defineModule({
 		{ name: '0004_inbox_folders', sql: m0004 },
 		{ name: '0005_spam', sql: m0005 },
 		{ name: '0006_extra_mailboxes', sql: m0006 },
-		{ name: '0007_mailbox_servers', sql: m0007 }
+		{ name: '0007_mailbox_servers', sql: m0007 },
+		{ name: '0008_mailbox_sync', sql: m0008 }
 	],
 	settings: [
 		{

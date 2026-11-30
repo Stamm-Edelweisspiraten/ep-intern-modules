@@ -1,8 +1,10 @@
 <script lang="ts">
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
+	import Eye from '@lucide/svelte/icons/eye';
 	import Mail from '@lucide/svelte/icons/mail';
 	import Paperclip from '@lucide/svelte/icons/paperclip';
 	import Send from '@lucide/svelte/icons/send';
+	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import X from '@lucide/svelte/icons/x';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -13,7 +15,6 @@
 		AssistRichTextEditor,
 		BUSY_SEND,
 		ConfirmDialog,
-		FormField,
 		LoadingState,
 		PageHeader,
 		PageTitle
@@ -21,13 +22,12 @@
 	import { Alert, AlertDescription } from '$lib/components/ui/alert';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
-	import * as Card from '$lib/components/ui/card';
 	import { contrastTextColor } from '$lib/components/ui/color-picker/color';
 	import { Input } from '$lib/components/ui/input';
 	import { SelectField } from '$lib/components/ui/select-field';
-	import * as Tabs from '$lib/components/ui/tabs';
 	import { apiFetch, can } from '$lib/sdk/client';
 	import { assistStatus } from '$lib/sdk/client/assist';
+	import { cn } from '$lib/utils';
 	import {
 		type ComposePrefill,
 		emailAddress,
@@ -39,6 +39,7 @@
 		MAX_FILES,
 		MAX_TOTAL_BYTES,
 		type MessageDetail,
+		type MessageDraft,
 		type MessageLayout,
 		type MessagePreview,
 		type RecipientsResult,
@@ -148,6 +149,8 @@
 			layout = s.layoutDefault;
 			applyPreset();
 			await applyInboxPrefill(s);
+			await applyDraft(s);
+			lastSaved = JSON.stringify(draftData());
 			loadError = '';
 		} catch (e) {
 			loadError = errorText(e, 'Die Absender konnten nicht geladen werden.');
@@ -177,7 +180,122 @@
 		if (action && /^[0-9a-f-]{36}$/i.test(action)) actionId = action;
 		const fromUrl = urlParams().get('group');
 		if (fromUrl && !groupIds.includes(fromUrl)) groupIds = [...groupIds, fromUrl];
+		// Kontaktspalte: „Mail“ an eine Adresse
+		const to = asAddress(urlParams().get('to') ?? '');
+		if (to && !addresses.includes(to)) addresses = [...addresses, to];
 	}
+
+	// --- Entwürfe (automatisch speichern, ohne neu hochgeladene Anhänge) ---------------------
+	let draftId = $state<string | null>(null);
+	let draftSavedAt = $state<string | null>(null);
+	let draftBusy = $state(false);
+	let lastSaved = '';
+	/** Formularstand für den Entwurf */
+	function draftData() {
+		return {
+			senderKey,
+			layout,
+			replyTo,
+			subject,
+			bodyHtml,
+			groupIds,
+			members,
+			addresses,
+			excluded,
+			composeMode,
+			replyOf,
+			forwardOf,
+			forwarded
+		};
+	}
+	async function applyDraft(s: SendersResponse) {
+		const id = urlParams().get('draft');
+		if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return;
+		const draft = await apiFetch<MessageDraft>(`${BASE}/drafts/${id}`);
+		const d = draft.data as Partial<ReturnType<typeof draftData>>;
+		draftId = draft.id;
+		draftSavedAt = draft.updatedAt;
+		if (d.senderKey && s.senders.some((x) => x.key === d.senderKey)) senderKey = d.senderKey;
+		if (d.layout) layout = d.layout;
+		replyTo = d.replyTo ?? '';
+		subject = d.subject ?? '';
+		bodyHtml = d.bodyHtml ?? '';
+		groupIds = d.groupIds ?? [];
+		members = d.members ?? [];
+		addresses = d.addresses ?? [];
+		excluded = d.excluded ?? [];
+		composeMode = d.composeMode ?? null;
+		replyOf = d.replyOf ?? null;
+		forwardOf = d.forwardOf ?? null;
+		forwarded = d.forwarded ?? [];
+	}
+	const hasContent = () =>
+		!!(subject.trim() || !bodyEmpty || groupIds.length || members.length || addresses.length);
+	/** Laufendes Speichern (Senden/Verwerfen warten darauf, sonst bliebe ein Entwurf übrig) */
+	let saving: Promise<void> | null = null;
+	/** Nach Senden/Verwerfen nicht mehr speichern */
+	let finished = false;
+	async function saveDraft(manual = false): Promise<void> {
+		if (saving) {
+			if (!manual) return saving;
+			// „Als Entwurf speichern“ während eines automatischen Speicherns: danach selbst speichern (mit Rückmeldung)
+			await saving.catch(() => undefined);
+		}
+		saving = doSaveDraft(manual).finally(() => {
+			saving = null;
+		});
+		return saving;
+	}
+	async function doSaveDraft(manual: boolean) {
+		const json = JSON.stringify(draftData());
+		if (finished || (!manual && json === lastSaved) || !hasContent()) return;
+		draftBusy = true;
+		let ok = false;
+		try {
+			const body = JSON.stringify({ subject: subject.trim(), data: draftData() });
+			const saved = draftId
+				? await apiFetch<MessageDraft>(`${BASE}/drafts/${draftId}`, { method: 'PUT', body })
+				: await apiFetch<MessageDraft>(`${BASE}/drafts`, { method: 'POST', body });
+			draftId = saved.id;
+			draftSavedAt = saved.updatedAt;
+			lastSaved = json;
+			ok = true;
+			if (manual) toast.success('Als Entwurf gespeichert');
+		} catch (e) {
+			if (manual) toast.error(errorText(e, 'Der Entwurf konnte nicht gespeichert werden.'));
+		} finally {
+			draftBusy = false;
+		}
+		// während des Speicherns weitergeschrieben: gleich noch einmal (nicht nach einem Fehler – keine Schleife)
+		if (ok && !finished && JSON.stringify(draftData()) !== lastSaved) {
+			setTimeout(() => void saveDraft(), 3000);
+		}
+	}
+	/** Entwurf endgültig entfernen (nach einem laufenden Speichern) */
+	async function dropDraft() {
+		finished = true;
+		await saving?.catch(() => undefined);
+		if (draftId) {
+			await apiFetch(`${BASE}/drafts/${draftId}`, { method: 'DELETE' }).catch(() => undefined);
+		}
+		lastSaved = JSON.stringify(draftData());
+	}
+	// Automatisch 3 s nach der letzten Änderung (liest den Zustand nur über `draftData`)
+	$effect(() => {
+		if (loading) return;
+		const json = JSON.stringify(draftData());
+		if (json === lastSaved) return;
+		const t = setTimeout(() => untrack(() => void saveDraft()), 3000);
+		return () => clearTimeout(t);
+	});
+	/** Verwerfen: Entwurf löschen und schließen */
+	async function discard() {
+		await dropDraft();
+		if (onclose) onclose();
+		else location.assign(BASE);
+	}
+	let showReplyTo = $state(false);
+	let fileInput = $state<HTMLInputElement | null>(null);
 	/** Vorbelegung für Antworten/Weiterleiten aus dem Posteingang laden */
 	async function applyInboxPrefill(s: SendersResponse) {
 		const params = urlParams();
@@ -556,6 +674,7 @@
 				body: form
 			});
 			toast.success('Nachricht wird gesendet');
+			await dropDraft();
 			if (onsent) onsent(created.id);
 			else location.assign(`${BASE}/${created.id}`);
 		} catch (e) {
@@ -571,10 +690,10 @@
 	<PageTitle title={pageTitle} />
 {/if}
 
-<div class={embedded ? 'space-y-4' : 'space-y-6'}>
+<div class={cn('flex min-h-0 flex-col', embedded ? 'h-full gap-3' : 'gap-4')}>
 	{#if embedded}
 		<div class="flex items-center justify-between gap-2">
-			<h2 class="text-section">{pageTitle}</h2>
+			<h2 class="truncate text-lg font-semibold tracking-tight">{subject.trim() || pageTitle}</h2>
 			<Button variant="ghost" size="icon-sm" aria-label="Schließen" onclick={onclose}>
 				<X class="size-4" />
 			</Button>
@@ -606,27 +725,87 @@
 			</AlertDescription>
 		</Alert>
 	{:else if senders}
-		<!-- overflow-visible: die Trefferliste darf über die Karte hinausragen -->
-		<Card.Root class="overflow-visible">
-			<Card.Header><Card.Title level={2}>Empfänger</Card.Title></Card.Header>
-			<Card.Content class="space-y-4">
-				<div class="space-y-2">
-					<FormField
-						label="An"
-						id="m-to"
-						error={errors.recipients}
-						hint="Gruppe, Name oder E-Mail-Adresse eingeben und mit Enter übernehmen – mehrere Adressen lassen sich auch einfügen"
-					>
-						<div class="relative">
+		<!-- Ein Kasten wie im Mailprogramm: Kopfzeilen, Editor, Leiste unten -->
+		<div class={cn('flex min-h-0 flex-col rounded-lg border bg-background', embedded && 'flex-1')}>
+			<!-- Von -->
+			<div class="flex items-center gap-3 border-b px-3 py-1.5">
+				<label for="m-sender" class="w-16 shrink-0 text-sm text-muted-foreground">Von</label>
+				<div
+					class="min-w-0 flex-1 [&_button]:border-0 [&_button]:bg-transparent [&_button]:px-0 [&_button]:shadow-none dark:[&_button]:bg-transparent"
+				>
+					<SelectField id="m-sender" label="Von" options={senderOptions} bind:value={senderKey} />
+				</div>
+			</div>
+			{#if errors.senderKey}
+				<p class="border-b px-3 py-1 text-xs text-destructive" role="alert">{errors.senderKey}</p>
+			{/if}
+
+			<!-- An -->
+			<div class="relative border-b px-3 py-1.5">
+				<div class="flex items-start gap-3">
+					<label for="m-to" class="w-16 shrink-0 pt-1.5 text-sm text-muted-foreground">An</label>
+					<div class="min-w-0 flex-1">
+						<div class="flex flex-wrap items-center gap-1.5">
+							{#each groupIds as gid (gid)}
+								{@const g = groupById(gid)}
+								<Badge
+									variant="outline"
+									class="gap-1"
+									style={g?.color
+										? `background-color:${g.color};color:${contrastTextColor(g.color)};border-color:${g.color}`
+										: ''}
+								>
+									{g?.name ?? 'Gruppe'}
+									<button
+										type="button"
+										class="focus-ring rounded-sm"
+										aria-label={`Gruppe ${g?.name ?? ''} entfernen`}
+										onclick={() => removeGroup(gid)}
+									>
+										<X class="size-3" />
+									</button>
+								</Badge>
+							{/each}
+							{#each members as m (m.id)}
+								<Badge variant="secondary" class="gap-1">
+									{m.name}
+									<button
+										type="button"
+										class="focus-ring rounded-sm"
+										aria-label={`${m.name} entfernen`}
+										onclick={() => removeMember(m.id)}
+									>
+										<X class="size-3" />
+									</button>
+								</Badge>
+							{/each}
+							{#each addresses as a (a)}
+								<Badge variant="outline" class="gap-1">
+									<Mail class="size-3" aria-hidden="true" />
+									{a}
+									<button
+										type="button"
+										class="focus-ring rounded-sm"
+										aria-label={`${a} entfernen`}
+										onclick={() => removeAddress(a)}
+									>
+										<X class="size-3" />
+									</button>
+								</Badge>
+							{/each}
 							<Input
 								id="m-to"
 								role="combobox"
+								class="h-8 min-w-48 flex-1 border-0 bg-transparent px-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
 								aria-expanded={open}
 								aria-controls="m-to-list"
 								aria-autocomplete="list"
 								aria-activedescendant={open ? `m-to-opt-${activeIndex}` : undefined}
+								aria-describedby="m-to-hint"
 								bind:value={search}
-								placeholder="Gruppe, Mitglied oder E-Mail-Adresse …"
+								placeholder={groupIds.length || members.length || addresses.length
+									? ''
+									: 'Gruppe, Mitglied oder E-Mail-Adresse …'}
 								autocomplete="off"
 								onfocus={() => (focused = true)}
 								onblur={() =>
@@ -637,152 +816,113 @@
 								onkeydown={onKey}
 								onpaste={onPaste}
 							/>
-							{#if open}
-								<ul
-									id="m-to-list"
-									role="listbox"
-									aria-label="Vorschläge"
-									class="absolute z-20 mt-1 max-h-64 w-full overflow-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
-								>
-									{#each options as o, i (o.kind + o.id)}
-										{#if i === 0 || options[i - 1]!.kind !== o.kind}
-											<li
-												role="presentation"
-												class="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground"
-											>
-												{OPTION_HEADINGS[o.kind]}
-											</li>
-										{/if}
-										<li
-											id={`m-to-opt-${i}`}
-											role="option"
-											aria-selected={i === activeIndex}
-											class="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-sm {i ===
-											activeIndex
-												? 'bg-muted'
-												: ''}"
-											onmousedown={(e) => {
-												e.preventDefault();
-												choose(o);
-											}}
-											onmouseenter={() => (activeIndex = i)}
-										>
-											{#if o.kind === 'address'}
-												<Mail class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-											{:else if o.kind === 'group'}
-												<span
-													class="size-3 shrink-0 rounded-full border"
-													style:background-color={o.color ?? 'transparent'}
-													aria-hidden="true"
-												></span>
-											{/if}
-											{o.label}
-										</li>
-									{/each}
-								</ul>
-							{/if}
 						</div>
-					</FormField>
-					{#if groupIds.length || members.length || addresses.length}
-						<ul class="flex flex-wrap gap-2" aria-label="Empfänger">
-							{#each groupIds as gid (gid)}
-								{@const g = groupById(gid)}
-								<li>
-									<Badge
-										variant="outline"
-										class="gap-1"
-										style={g?.color
-											? `background-color:${g.color};color:${contrastTextColor(g.color)};border-color:${g.color}`
-											: ''}
-									>
-										{g?.name ?? 'Gruppe'}
-										<button
-											type="button"
-											class="focus-ring rounded-sm"
-											aria-label={`Gruppe ${g?.name ?? ''} entfernen`}
-											onclick={() => removeGroup(gid)}
-										>
-											<X class="size-3" />
-										</button>
-									</Badge>
-								</li>
-							{/each}
-							{#each members as m (m.id)}
-								<li>
-									<Badge variant="secondary" class="gap-1">
-										{m.name}
-										<button
-											type="button"
-											class="focus-ring rounded-sm"
-											aria-label={`${m.name} entfernen`}
-											onclick={() => removeMember(m.id)}
-										>
-											<X class="size-3" />
-										</button>
-									</Badge>
-								</li>
-							{/each}
-							{#each addresses as a (a)}
-								<li>
-									<Badge variant="outline" class="gap-1">
-										<Mail class="size-3" aria-hidden="true" />
-										{a}
-										<button
-											type="button"
-											class="focus-ring rounded-sm"
-											aria-label={`${a} entfernen`}
-											onclick={() => removeAddress(a)}
-										>
-											<X class="size-3" />
-										</button>
-									</Badge>
-								</li>
-							{/each}
-						</ul>
-					{/if}
+						<span id="m-to-hint" class="sr-only">
+							Gruppe, Name oder E-Mail-Adresse eingeben und mit Enter übernehmen – mehrere Adressen
+							lassen sich auch einfügen
+						</span>
+					</div>
+					<button
+						type="button"
+						class="focus-ring shrink-0 rounded px-1 pt-1.5 text-xs text-muted-foreground hover:text-foreground"
+						aria-expanded={showReplyTo || !!replyTo}
+						onclick={() => (showReplyTo = !showReplyTo)}
+					>
+						Antwort an
+					</button>
 				</div>
-
-				<div aria-live="polite" class="space-y-2 text-sm">
+				{#if open}
+					<ul
+						id="m-to-list"
+						role="listbox"
+						aria-label="Vorschläge"
+						class="absolute top-full right-3 left-22 z-20 mt-1 max-h-64 overflow-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
+					>
+						{#each options as o, i (o.kind + o.id)}
+							{#if i === 0 || options[i - 1]!.kind !== o.kind}
+								<li
+									role="presentation"
+									class="px-2 pt-1.5 pb-0.5 text-xs font-medium text-muted-foreground"
+								>
+									{OPTION_HEADINGS[o.kind]}
+								</li>
+							{/if}
+							<li
+								id={`m-to-opt-${i}`}
+								role="option"
+								aria-selected={i === activeIndex}
+								class="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-sm {i ===
+								activeIndex
+									? 'bg-muted'
+									: ''}"
+								onmousedown={(e) => {
+									e.preventDefault();
+									choose(o);
+								}}
+								onmouseenter={() => (activeIndex = i)}
+							>
+								{#if o.kind === 'address'}
+									<Mail class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+								{:else if o.kind === 'group'}
+									<span
+										class="size-3 shrink-0 rounded-full border"
+										style:background-color={o.color ?? 'transparent'}
+										aria-hidden="true"
+									></span>
+								{/if}
+								{o.label}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				<!-- Empfänger-Zusammenfassung -->
+				<div aria-live="polite" class="space-y-1.5 pl-19 text-xs">
+					{#if errors.recipients}
+						<p class="text-destructive" role="alert">{errors.recipients}</p>
+					{/if}
 					{#if previewBusy && !preview}
 						<p class="text-muted-foreground">Empfänger werden ermittelt …</p>
 					{:else if previewError}
 						<p class="text-destructive" role="alert">{previewError}</p>
 					{:else if preview}
-						<p>
-							<strong>{preview.recipients.length}</strong> Adressen
+						<p class="text-muted-foreground">
+							<strong class="text-foreground">{preview.recipients.length}</strong> Adressen
 							{#if preview.members}
-								von <strong>{preview.members}</strong> Mitgliedern
+								von <strong class="text-foreground">{preview.members}</strong> Mitgliedern
 							{/if}
 							{#if preview.external}
 								{preview.members ? '+' : '–'}
-								<strong>{preview.external}</strong>
+								<strong class="text-foreground">{preview.external}</strong>
 								{preview.external === 1 ? 'einzelne Adresse' : 'einzelne Adressen'}
 							{/if}
 							{#if preview.recipients.length > 0}
+								·
 								<button
 									type="button"
-									class="ml-1 text-link underline"
+									class="text-link underline"
 									onclick={() => (showAddresses = !showAddresses)}
 								>
 									{showAddresses ? 'Liste ausblenden' : 'Liste anzeigen'}
 								</button>
 							{/if}
+							{#if preview.exited}
+								· {preview.exited} ausgetretene übersprungen
+							{/if}
+							{#if excluded.length}
+								· {excluded.length} ausgeschlossen
+								<button type="button" class="text-link underline" onclick={() => (excluded = [])}>
+									zurücksetzen
+								</button>
+							{/if}
 						</p>
 						{#if preview.withoutEmail.length}
-							<Alert variant="warning">
-								<AlertDescription>
-									Ohne E-Mail-Adresse (werden nicht angeschrieben):
-									{preview.withoutEmail.map((m) => m.name).join(', ')}
-								</AlertDescription>
-							</Alert>
-						{/if}
-						{#if preview.exited}
-							<p class="text-muted-foreground">
-								{preview.exited} ausgetretene Mitglieder werden übersprungen.
+							<p class="text-warning">
+								Ohne E-Mail-Adresse (werden nicht angeschrieben):
+								{preview.withoutEmail.map((m) => m.name).join(', ')}
 							</p>
 						{/if}
 						{#if showAddresses}
-							<ul class="max-h-56 divide-y overflow-auto rounded-md border">
+							<ul class="max-h-48 divide-y overflow-auto rounded-md border text-sm">
 								{#each preview.recipients as r (r.address)}
 									<li class="flex items-center justify-between gap-2 px-3 py-1">
 										<span class="min-w-0 truncate">
@@ -810,106 +950,58 @@
 								{/each}
 							</ul>
 						{/if}
-						{#if excluded.length}
-							<p class="text-muted-foreground">
-								{excluded.length} Mitglieder ausgeschlossen.
-								<button type="button" class="text-link underline" onclick={() => (excluded = [])}>
-									Zurücksetzen
-								</button>
-							</p>
-						{/if}
-					{:else}
-						<p class="text-muted-foreground">Noch keine Empfänger gewählt.</p>
 					{/if}
 				</div>
-			</Card.Content>
-		</Card.Root>
+			</div>
 
-		<Card.Root>
-			<Card.Header><Card.Title level={2}>Absender</Card.Title></Card.Header>
-			<Card.Content class="grid gap-4 sm:grid-cols-2">
-				<FormField label="Gesendet von" id="m-sender" error={errors.senderKey} required>
-					<SelectField
-						id="m-sender"
-						label="Gesendet von"
-						options={senderOptions}
-						bind:value={senderKey}
-					/>
-				</FormField>
-				<FormField
-					label="Antworten gehen an"
-					id="m-reply"
-					hint="Leer = {senders.inboxEnabled || senders.replyToDefault === 'sender'
-						? 'Absenderadresse (Antworten landen im Posteingang)'
-						: 'E-Mail-Adresse deines Kontos'}"
-				>
+			{#if showReplyTo || replyTo}
+				<div class="flex items-center gap-3 border-b px-3 py-1.5">
+					<label for="m-reply" class="w-16 shrink-0 text-sm text-muted-foreground"
+						>Antwort an</label
+					>
 					<Input
 						id="m-reply"
 						type="email"
+						class="h-8 border-0 bg-transparent px-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
 						bind:value={replyTo}
 						placeholder={replyToPlaceholder}
 						autocomplete="off"
 					/>
-				</FormField>
-				<FormField
-					label="Aussehen"
-					id="m-layout"
-					hint="Einfach sieht aus wie eine Mail aus dem Mailprogramm und hat den geringsten Spam-Wert"
+				</div>
+			{/if}
+
+			<!-- Betreff -->
+			<div class="flex items-center gap-3 border-b px-3 py-1.5">
+				<label for="m-subject" class="w-16 shrink-0 text-sm text-muted-foreground">Betreff</label>
+				<div
+					class="min-w-0 flex-1 [&_input]:h-8 [&_input]:border-0 [&_input]:bg-transparent [&_input]:px-0 [&_input]:shadow-none [&_input]:focus-visible:ring-0 dark:[&_input]:bg-transparent"
 				>
-					<SelectField
-						id="m-layout"
-						label="Aussehen"
-						options={layoutOptions}
-						value={layout}
-						onchange={(v) => (layout = (v as MessageLayout) ?? 'stamm')}
+					<AssistInput
+						id="m-subject"
+						bind:value={subject}
+						maxlength={200}
+						autocomplete="off"
+						assist={subjectAssist}
+						source={() => bodyHtml}
 					/>
-				</FormField>
-				{#if senders.deliverabilityHint}
-					<p class="text-xs text-warning sm:col-span-2" role="note">
-						{senders.deliverabilityHint}
-					</p>
-				{/if}
-				{#if senders.personalHint}
-					<p class="text-xs text-muted-foreground sm:col-span-2">{senders.personalHint}</p>
-				{/if}
-			</Card.Content>
-		</Card.Root>
-
-		<Card.Root>
-			<Card.Header><Card.Title level={2}>Nachricht</Card.Title></Card.Header>
-			<Card.Content class="space-y-4">
-				<Tabs.Root
-					value={messageTab}
-					onValueChange={(v) => (messageTab = v === 'preview' ? 'preview' : 'write')}
+				</div>
+			</div>
+			{#if errors.subject || subjectHint}
+				<p
+					class={cn(
+						'border-b px-3 py-1 text-xs',
+						errors.subject ? 'text-destructive' : 'text-warning'
+					)}
+					role={errors.subject ? 'alert' : undefined}
 				>
-					<Tabs.List variant="line" aria-label="Ansicht der Nachricht">
-						<Tabs.Trigger value="write">Schreiben</Tabs.Trigger>
-						<Tabs.Trigger value="preview">Vorschau</Tabs.Trigger>
-					</Tabs.List>
-				</Tabs.Root>
+					{errors.subject || subjectHint}
+				</p>
+			{/if}
 
+			<!-- Text bzw. Vorschau -->
+			<div class="min-h-0 flex-1 overflow-y-auto">
 				{#if messageTab === 'preview'}
-					<div class="space-y-3">
-						<dl
-							class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-md border bg-muted/40 px-3 py-2 text-sm"
-						>
-							<dt class="text-muted-foreground">Von</dt>
-							<dd class="min-w-0 break-words">{mailPreview?.from ?? chosenSender?.label ?? '–'}</dd>
-							<dt class="text-muted-foreground">An</dt>
-							<dd class="min-w-0 break-words">{previewTo}</dd>
-							<dt class="text-muted-foreground">Antwort an</dt>
-							<dd class="min-w-0 break-words">{replyTo.trim() || replyToPlaceholder || '–'}</dd>
-							<dt class="text-muted-foreground">Betreff</dt>
-							<dd class="min-w-0 font-medium break-words">
-								{subject.trim() || '(kein Betreff)'}
-							</dd>
-							{#if attachmentCount}
-								<dt class="text-muted-foreground">Anhänge</dt>
-								<dd class="min-w-0 break-words">
-									{[...forwarded.map((f) => f.filename), ...files.map((f) => f.name)].join(', ')}
-								</dd>
-							{/if}
-						</dl>
+					<div class="space-y-2 p-3">
 						{#if mailPreviewError}
 							<p class="text-sm text-destructive" role="alert">{mailPreviewError}</p>
 						{:else if !mailPreview}
@@ -920,143 +1012,168 @@
 								title="Vorschau der E-Mail"
 								srcdoc={mailPreview.html}
 								sandbox="allow-popups allow-popups-to-escape-sandbox"
-								class="h-[36rem] w-full rounded-md border bg-white"
+								class="h-[32rem] w-full rounded-md border bg-white"
 							></iframe>
 							<p class="text-xs text-muted-foreground">
-								So sieht die Mail ungefähr aus – jedes Mailprogramm stellt sie etwas anders dar.
+								An {previewTo} · so sieht die Mail ungefähr aus – jedes Mailprogramm stellt sie
+								etwas anders dar.
 							</p>
 						{/if}
 					</div>
 				{/if}
-
-				<!-- Bleibt beim Wechsel zur Vorschau eingehängt (Editor-Zustand, Datei-Auswahl) -->
-				<div class="space-y-4" hidden={messageTab !== 'write'}>
-					<FormField
-						label="Betreff"
-						id="m-subject"
-						error={errors.subject}
-						hint={subjectHint || undefined}
-						required
-					>
-						<AssistInput
-							id="m-subject"
-							bind:value={subject}
-							maxlength={200}
-							autocomplete="off"
-							assist={subjectAssist}
-							source={() => bodyHtml}
-						/>
-					</FormField>
-					<div class="space-y-1.5">
-						<span class="text-sm font-medium" id="m-body-label">Text</span>
-						<AssistRichTextEditor
-							id="m-body"
-							label="Nachrichtentext"
-							bind:value={bodyHtml}
-							assist={bodyAssist}
-							invalid={!!errors.bodyHtml}
-							describedby={errors.bodyHtml ? 'm-body-error' : undefined}
-							placeholder="Liebe Eltern, liebe Pfadfinder*innen …"
-							minHeight="16rem"
-						/>
-						{#if errors.bodyHtml}
-							<p id="m-body-error" class="text-xs text-destructive" role="alert">
-								{errors.bodyHtml}
-							</p>
-						{/if}
-					</div>
-
-					<div class="space-y-2">
-						<div class="flex flex-wrap items-center gap-3">
-							<label
-								class="focus-within:ring-ring inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-sm hover:bg-muted focus-within:ring-2"
-							>
-								<Paperclip class="size-4" />
-								Dateien anhängen
-								<input
-									type="file"
-									multiple
-									class="sr-only"
-									aria-label="Dateien anhängen"
-									onchange={(e) => {
-										addFiles(e.currentTarget.files);
-										e.currentTarget.value = '';
-									}}
-								/>
-							</label>
-							<span class="text-xs text-muted-foreground">
-								Bis zu {MAX_FILES} Dateien, je {formatSize(MAX_FILE_BYTES)}, zusammen
-								{formatSize(MAX_TOTAL_BYTES)} (PDF, Bilder, Office, Text, ZIP)
-							</span>
-						</div>
-						{#if fileError}
-							<p class="text-xs text-destructive" role="alert">{fileError}</p>
-						{/if}
-						{#if attachmentCount}
-							<ul class="divide-y rounded-md border" aria-label="Anhänge">
-								{#each forwarded as f (f.id)}
-									<li class="flex items-center justify-between gap-2 px-3 py-1.5 text-sm">
-										<span class="flex min-w-0 items-center gap-2">
-											<span class="truncate">{f.filename}</span>
-											<Badge variant="secondary">aus der Nachricht</Badge>
-										</span>
-										<span class="flex shrink-0 items-center gap-2">
-											<span class="text-xs text-muted-foreground tabular-nums">
-												{formatSize(f.size)}
-											</span>
-											<button
-												type="button"
-												class="focus-ring rounded-sm"
-												aria-label={`${f.filename} entfernen`}
-												onclick={() => (forwarded = forwarded.filter((x) => x.id !== f.id))}
-											>
-												<X class="size-4" />
-											</button>
-										</span>
-									</li>
-								{/each}
-								{#each files as f, i (f.name + i)}
-									<li class="flex items-center justify-between gap-2 px-3 py-1.5 text-sm">
-										<span class="min-w-0 truncate">{f.name}</span>
-										<span class="flex shrink-0 items-center gap-2">
-											<span class="text-xs text-muted-foreground tabular-nums">
-												{formatSize(f.size)}
-											</span>
-											<button
-												type="button"
-												class="focus-ring rounded-sm"
-												aria-label={`${f.name} entfernen`}
-												onclick={() => (files = files.filter((_, j) => j !== i))}
-											>
-												<X class="size-4" />
-											</button>
-										</span>
-									</li>
-								{/each}
-							</ul>
-							<p class="text-xs text-muted-foreground tabular-nums">
-								Gesamt {formatSize(totalBytes)}
-							</p>
-						{/if}
-					</div>
+				<!-- Bleibt beim Wechsel zur Vorschau eingehängt (Editor-Zustand) -->
+				<div
+					class="[&_.tiptap]:min-h-[18rem] [&>div]:rounded-none [&>div]:border-0"
+					hidden={messageTab !== 'write'}
+				>
+					<AssistRichTextEditor
+						id="m-body"
+						label="Nachrichtentext"
+						bind:value={bodyHtml}
+						assist={bodyAssist}
+						invalid={!!errors.bodyHtml}
+						describedby={errors.bodyHtml ? 'm-body-error' : undefined}
+						placeholder="Liebe Eltern, liebe Pfadfinder*innen …"
+						minHeight={embedded ? '22rem' : '18rem'}
+					/>
+					{#if errors.bodyHtml}
+						<p id="m-body-error" class="px-3 pb-2 text-xs text-destructive" role="alert">
+							{errors.bodyHtml}
+						</p>
+					{/if}
 				</div>
-			</Card.Content>
-		</Card.Root>
+			</div>
+
+			{#if attachmentCount || fileError}
+				<div class="space-y-1 border-t px-3 py-2">
+					{#if fileError}
+						<p class="text-xs text-destructive" role="alert">{fileError}</p>
+					{/if}
+					<ul class="flex flex-wrap gap-1.5" aria-label="Anhänge">
+						{#each forwarded as f (f.id)}
+							<li class="flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs">
+								<Paperclip class="size-3" aria-hidden="true" />
+								<span class="max-w-48 truncate">{f.filename}</span>
+								<span class="text-muted-foreground tabular-nums">{formatSize(f.size)}</span>
+								<button
+									type="button"
+									class="focus-ring rounded-sm"
+									aria-label={`${f.filename} entfernen`}
+									onclick={() => (forwarded = forwarded.filter((x) => x.id !== f.id))}
+								>
+									<X class="size-3" />
+								</button>
+							</li>
+						{/each}
+						{#each files as f, i (f.name + i)}
+							<li class="flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs">
+								<Paperclip class="size-3" aria-hidden="true" />
+								<span class="max-w-48 truncate">{f.name}</span>
+								<span class="text-muted-foreground tabular-nums">{formatSize(f.size)}</span>
+								<button
+									type="button"
+									class="focus-ring rounded-sm"
+									aria-label={`${f.name} entfernen`}
+									onclick={() => (files = files.filter((_, j) => j !== i))}
+								>
+									<X class="size-3" />
+								</button>
+							</li>
+						{/each}
+					</ul>
+					{#if attachmentCount}
+						<p class="text-[0.6875rem] text-muted-foreground tabular-nums">
+							Gesamt {formatSize(totalBytes)} · bis {MAX_FILES} Dateien, je
+							{formatSize(MAX_FILE_BYTES)}, zusammen {formatSize(MAX_TOTAL_BYTES)}
+						</p>
+					{/if}
+				</div>
+			{/if}
+
+			<!-- Leiste unten -->
+			<div class="flex flex-wrap items-center gap-1 border-t px-2 py-2">
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					title="Verwerfen"
+					aria-label="Verwerfen"
+					onclick={discard}
+				>
+					<Trash2 class="size-4" />
+				</Button>
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					title="Dateien anhängen"
+					aria-label="Dateien anhängen"
+					onclick={() => fileInput?.click()}
+				>
+					<Paperclip class="size-4" />
+				</Button>
+				<input
+					bind:this={fileInput}
+					type="file"
+					multiple
+					class="sr-only"
+					tabindex="-1"
+					aria-hidden="true"
+					onchange={(e) => {
+						addFiles(e.currentTarget.files);
+						e.currentTarget.value = '';
+					}}
+				/>
+				<Button
+					variant="ghost"
+					size="icon-sm"
+					class={cn(messageTab === 'preview' && 'bg-muted')}
+					title={messageTab === 'preview' ? 'Zurück zum Text' : 'Vorschau'}
+					aria-label="Vorschau"
+					aria-pressed={messageTab === 'preview'}
+					onclick={() => (messageTab = messageTab === 'preview' ? 'write' : 'preview')}
+				>
+					<Eye class="size-4" />
+				</Button>
+				<div
+					class="w-48 [&_button]:h-8 [&_button]:border-0 [&_button]:bg-transparent [&_button]:shadow-none dark:[&_button]:bg-transparent"
+				>
+					<SelectField
+						id="m-layout"
+						label="Aussehen"
+						options={layoutOptions}
+						value={layout}
+						onchange={(v) => (layout = (v as MessageLayout) ?? 'stamm')}
+					/>
+				</div>
+				<span class="ml-auto flex flex-wrap items-center gap-2">
+					{#if draftSavedAt}
+						<span class="text-xs text-muted-foreground">
+							Entwurf gespeichert um
+							{new Date(draftSavedAt).toLocaleTimeString('de-DE', {
+								hour: '2-digit',
+								minute: '2-digit'
+							})}
+						</span>
+					{/if}
+					<Button variant="ghost" size="sm" onclick={() => saveDraft(true)} disabled={draftBusy}>
+						Als Entwurf speichern
+					</Button>
+					<Button size="sm" onclick={askSend} disabled={busy}>
+						<Send class="size-4" />
+						{busy ? BUSY_SEND : 'Senden'}
+					</Button>
+				</span>
+			</div>
+		</div>
 
 		{#if formError}
 			<p class="text-sm text-destructive" role="alert">{formError}</p>
 		{/if}
-		<div class="flex flex-wrap justify-end gap-2">
-			{#if onclose}
-				<Button variant="outline" onclick={onclose}>Abbrechen</Button>
-			{:else}
-				<Button variant="outline" href={BASE}>Abbrechen</Button>
-			{/if}
-			<Button onclick={askSend} disabled={busy}>
-				<Send class="size-4" />
-				{busy ? BUSY_SEND : 'Senden'}
-			</Button>
-		</div>
+		{#if senders.deliverabilityHint}
+			<p class="text-xs text-warning" role="note">{senders.deliverabilityHint}</p>
+		{/if}
+		{#if senders.personalHint}
+			<p class="text-xs text-muted-foreground">{senders.personalHint}</p>
+		{/if}
 	{/if}
 </div>
 

@@ -11,8 +11,8 @@
  *    bricht der Lauf vorher ab, verhindert der Doppelimport-Schutz Duplikate beim nächsten Lauf.
  * 5. Benachrichtigungen (`inbox-notify.service.ts`) und Audit (nur Zähler).
  *
- * Zusatzpostfächer mit eigenem IMAP-Server (`pollOwnMailbox`) laufen im selben Lauf vorher: ohne Zuordnung
- * direkt ins Postfach, Mails bleiben auf dem Server (Fortschritt über UID/UIDVALIDITY, kein MOVE).
+ * Zusatzpostfächer mit eigenem IMAP-Server gleicht `imap-sync.service.ts` im selben Lauf vorher ab (alle Ordner,
+ * beide Richtungen).
  * Core-Aufrufe nie innerhalb einer Modul-Transaktion (PGlite).
  */
 import { createHash } from 'node:crypto';
@@ -27,14 +27,9 @@ import {
 	rowsOf,
 	safeFileName
 } from '$lib/sdk/server';
-import {
-	type ImapMailbox,
-	imapMailboxes,
-	saveImapState,
-	shortServerError
-} from './extra-mailbox.service';
 import { htmlToText, sanitizeInbound, textToHtml } from './html';
 import { type ImapConfig, type ImapMessage, openImap } from './imap.client';
+import { syncOwnMailboxes } from './imap-sync.service';
 import { type ParsedInbound, parseInbound } from './inbound-parse';
 import { notifyNewMail } from './inbox-notify.service';
 import { buildAddressIndex, routeAddresses, UNASSIGNED } from './mailbox';
@@ -52,6 +47,7 @@ import {
 import { isValidDomain } from './sender';
 import { loadSettings } from './sender.service';
 import { evaluateSpam, loadSpamEnvironment, type SpamEnvironment } from './spam.service';
+import type { SpamVerdict } from './spam-rules';
 
 const mdb = () => moduleDb(MODULE_ID);
 const system = () => core.auth.systemContext(MODULE_ID);
@@ -98,13 +94,13 @@ export interface ImportedMail {
 	notify: boolean;
 }
 
-interface Directory {
+export interface Directory {
 	entries: MailboxEntry[];
 	index: ReturnType<typeof buildAddressIndex>;
 	ownDomains: Set<string>;
 }
 
-async function loadDirectory(): Promise<Directory> {
+export async function loadDirectory(): Promise<Directory> {
 	const entries = await loadMailboxDirectory();
 	const settings = await loadSettings();
 	const ownDomains = new Set(entries.map((e) => e.address.split('@').pop() ?? ''));
@@ -194,14 +190,42 @@ async function removePaths(paths: string[]): Promise<void> {
 }
 
 /** Festes Ziel (Postfach mit eigenem Server) statt Zuordnung über die Adressen */
-interface FixedTarget {
+export interface FixedTarget {
 	key: string;
 	name: string;
 	address: string;
+	/** Ort auf dem Server (Postfach mit eigenem IMAP-Server) und Zustand daraus */
+	location?: MailLocation;
+}
+
+/** Ort einer Mail auf dem Server und was das in der App bedeutet */
+export interface MailLocation {
+	path: string;
+	uid: number;
+	/** App-Ordner (`null` = Posteingang) */
+	folderId: string | null;
+	/** liegt im Spam-Ordner des Servers */
+	spam: boolean;
+	/** liegt im Papierkorb des Servers */
+	trash: boolean;
+	/** liegt im Archiv-Ordner des Servers */
+	archive: boolean;
+	/** auf dem Server schon gelesen → für diese Konten als gelesen übernehmen */
+	seenBy: string[];
+	/** Flags auf dem Server (für den laufenden Abgleich gemerkt) */
+	seen?: boolean;
+	flagged?: boolean;
+	/** Benachrichtigen (nicht beim ersten Abgleich eines Ordners) */
+	notify: boolean;
+	/**
+	 * Bestand beim Erstimport: keine Spam-Regeln (sonst schlüge z. B. „viele Mails desselben Absenders in einer
+	 * Stunde“ an) – Spam ist nur, was auf dem Server im Spam-Ordner liegt.
+	 */
+	backfill?: boolean;
 }
 
 /** Eine Mail importieren: `true` = erledigt (verschieben), `false` = übersprungen (auch verschieben) */
-async function importOne(
+export async function importOne(
 	msg: ImapMessage,
 	dir: Directory,
 	spamEnv: SpamEnvironment,
@@ -210,7 +234,9 @@ async function importOne(
 ): Promise<'imported' | 'skipped'> {
 	const parsed = await parseInbound(msg.source);
 	if (parsed.ownNotification) return 'skipped';
-	const verdict = await evaluateSpam(spamEnv, parsed);
+	const verdict: SpamVerdict = fixed?.location?.backfill
+		? { spam: false, score: 0, source: null, reasons: [] }
+		: await evaluateSpam(spamEnv, parsed);
 	const candidates = [
 		...parsed.envelopeTo,
 		...parsed.to.map((a) => a.address),
@@ -238,14 +264,20 @@ async function importOne(
 	const from = parsed.from ?? { address: 'unbekannt@invalid', name: null };
 	const receivedAt = (parsed.date ?? new Date()).toISOString();
 
+	let added = 0;
 	for (const target of targets) {
+		const loc = target.location;
 		const exists = await mdb().transaction((tx) =>
 			rowsOf(
 				tx,
-				sql`SELECT 1 FROM inbox_messages WHERE mailbox_key = ${target.key} AND dedupe_key = ${dedupeKey}`
+				sql`SELECT id FROM inbox_messages WHERE mailbox_key = ${target.key} AND dedupe_key = ${dedupeKey}`
 			)
 		);
-		if (exists.length) continue;
+		if (exists.length) {
+			// schon da (z. B. auf dem Server verschoben): nur den Ort nachziehen
+			if (loc) await relocate(String(exists[0]!.id), loc);
+			continue;
+		}
 		const id = crypto.randomUUID();
 		const threadId = (await findThread(target.key, parsed)) ?? id;
 		const files = msg.truncated ? { stored: [], skipped: [] } : await storeAttachments(id, parsed);
@@ -258,7 +290,8 @@ async function importOne(
 							in_reply_to, references_list, thread_id, from_address, from_name, reply_to, to_list, cc_list,
 							subject, body_html, body_text, received_at, size, spam, auto_submitted, auth_result,
 							unassigned_reason, truncated, skipped_attachments, blocked_images,
-							spam_score, spam_reasons, spam_source)
+							spam_score, spam_reasons, spam_source, folder_id, imap_path, imap_uid, deleted_at, archived_at,
+							imap_seen, imap_flagged, starred)
 						VALUES (${id}, ${target.key}, ${target.address}, ${dedupeKey}, ${parsed.messageId},
 							${parsed.inReplyTo}, ${parsed.references.join(' ') || null}, ${threadId},
 							${from.address}, ${from.name}, ${parsed.replyTo},
@@ -269,11 +302,26 @@ async function importOne(
 							${msg.truncated},
 							${JSON.stringify(files.skipped.map((s) => ({ filename: s.filename, contentType: s.contentType, size: s.size })))}::jsonb,
 							${sanitized.blockedImages},
-							${verdict.score}, ${JSON.stringify(verdict.reasons)}::jsonb, ${verdict.source})
+							${verdict.score}, ${JSON.stringify(verdict.reasons)}::jsonb, ${verdict.source},
+							${loc?.folderId ?? null}, ${loc?.path ?? null}, ${loc?.uid ?? null},
+							${loc?.trash ? sql`now()` : null}, ${loc?.archive ? sql`now()` : null},
+							${loc?.seen ?? null}, ${loc?.flagged ?? null}, ${loc?.flagged === true})
 						ON CONFLICT (mailbox_key, dedupe_key) DO NOTHING
 						RETURNING id`
 				);
 				if (!rows.length) return false;
+				if (loc?.spam && !verdict.spam) {
+					await tx.execute(
+						sql`UPDATE inbox_messages SET spam = true, spam_source = 'server', spam_marked_at = now()
+							WHERE id = ${id}`
+					);
+				}
+				for (const userId of loc?.seenBy ?? []) {
+					await tx.execute(
+						sql`INSERT INTO inbox_reads (inbox_message_id, user_id) VALUES (${id}, ${userId})
+							ON CONFLICT DO NOTHING`
+					);
+				}
 				for (const a of files.stored) {
 					await tx.execute(
 						sql`INSERT INTO inbox_attachments (id, inbox_message_id, filename, content_type, size,
@@ -292,6 +340,7 @@ async function importOne(
 			await removePaths(files.stored.map((a) => a.path));
 			continue;
 		}
+		added++;
 		imported.push({
 			id,
 			mailboxKey: target.key,
@@ -300,13 +349,59 @@ async function importOne(
 			from,
 			subject: parsed.subject,
 			text: bodyText,
-			notify: !verdict.spam && !parsed.autoSubmitted
+			notify:
+				!verdict.spam &&
+				!parsed.autoSubmitted &&
+				(!loc || (loc.notify && !loc.spam && !loc.trash && loc.seenBy.length === 0))
 		});
 	}
-	return 'imported';
+	// schon vorhanden (Doppelimport): nicht als neu zählen
+	return added || targets.length === 0 ? 'imported' : 'skipped';
+}
+
+/**
+ * Ort einer schon importierten Mail nachziehen (auf dem Server verschoben): Ordner, Spam und Papierkorb
+ * folgen dem Server-Ordner.
+ */
+export async function relocate(id: string, loc: MailLocation): Promise<void> {
+	// Nur ein echter Umzug auf dem Server (bisheriger Ort bekannt und anders) setzt Ordner, Papierkorb, Archiv und
+	// Spam um. Der erste Treffer (z. B. nach dem Update oder neuen UIDs) ergänzt nur – sonst kämen in der App
+	// gelöschte, archivierte oder als Spam markierte Mails zurück. (Alle Ausdrücke sehen die alten Werte.)
+	// UID −1: vom Abgleich als verschwunden in den Papierkorb gelegt → Wiederauftauchen gilt als Umzug
+	const moved = sql`((imap_path IS NOT NULL AND imap_path <> ${loc.path}) OR imap_uid = -1)`;
+	await mdb().transaction((tx) =>
+		tx.execute(
+			sql`UPDATE inbox_messages SET imap_path = ${loc.path}, imap_uid = ${loc.uid},
+					folder_id = CASE WHEN ${moved} OR (imap_path IS NULL AND folder_id IS NULL) THEN ${loc.folderId}
+						ELSE folder_id END,
+					deleted_at = CASE WHEN ${loc.trash} THEN COALESCE(deleted_at, now())
+						WHEN ${moved} THEN NULL ELSE deleted_at END,
+					archived_at = CASE WHEN ${loc.archive} THEN COALESCE(archived_at, now())
+						WHEN ${moved} THEN NULL ELSE archived_at END,
+					spam = CASE WHEN ${loc.spam} THEN true
+						WHEN ${moved} AND spam_source IN ('server', 'user') THEN false ELSE spam END,
+					spam_source = CASE WHEN ${loc.spam} AND NOT spam THEN 'server'
+						WHEN ${moved} AND NOT ${loc.spam} AND spam_source IN ('server', 'user') THEN NULL
+						ELSE spam_source END
+				WHERE id = ${id}`
+		)
+	);
 }
 
 let current: Promise<PollResult> | null = null;
+/** Pause bis zum nächsten Durchgang eines laufenden Erstimports (`null` = keine Abrufe im Hintergrund, für Tests) */
+let continueDelayMs: number | null = 1000;
+export function setContinueDelayForTests(ms: number | null): void {
+	continueDelayMs = ms;
+}
+let lastSoon = 0;
+
+/** Abgleich sofort im Hintergrund anstoßen (beim Öffnen des Posteingangs), höchstens alle 20 s */
+export function pollSoon(): void {
+	if (continueDelayMs === null || current || Date.now() - lastSoon < 20_000) return;
+	lastSoon = Date.now();
+	void pollInbox(system()).catch(() => undefined);
+}
 
 /**
  * Ein Abruf. Läuft je Prozess höchstens einmal gleichzeitig (Job und „Jetzt abrufen“ teilen sich den Lauf).
@@ -317,6 +412,12 @@ export function pollInbox(ctx: RequestContext): Promise<PollResult> {
 		current = runPoll(ctx)
 			.then(async (r) => {
 				await savePollState('ok', r.message);
+				// Erstimport läuft noch: gleich weiter statt erst beim nächsten Job in einer Minute
+				if (r.pending && continueDelayMs !== null) {
+					setTimeout(() => {
+						if (!current) void pollInbox(system()).catch(() => undefined);
+					}, continueDelayMs);
+				}
 				return r;
 			})
 			.catch(async (e: unknown) => {
@@ -342,89 +443,8 @@ async function savePollState(status: 'ok' | 'error', message: string): Promise<v
 	);
 }
 
-/** Directory und Spam-Umgebung erst laden, wenn ein Postfach Mails hat (der Job läuft jede Minute) */
-function lazyEnvironment() {
-	let env: Promise<{ dir: Directory; spam: SpamEnvironment }> | null = null;
-	return () => {
-		env ??= loadDirectory().then(async (dir) => ({
-			dir,
-			spam: await loadSpamEnvironment(dir.ownDomains)
-		}));
-		return env;
-	};
-}
-
-/**
- * Ein Postfach mit eigenem IMAP-Server abrufen: neue Mails (UID > zuletzt übernommene) direkt ins Postfach.
- * Wirft nie; Fehler stehen im Status des Postfachs. Bei einem Fehler endet der Lauf an dieser Mail,
- * damit sie beim nächsten Mal erneut versucht wird.
- */
-async function pollOwnMailbox(
-	box: ImapMailbox,
-	environment: ReturnType<typeof lazyEnvironment>,
-	imported: ImportedMail[]
-): Promise<{ mails: number; skipped: number; failed: number }> {
-	const counts = { mails: 0, skipped: 0, failed: 0 };
-	let session: Awaited<ReturnType<typeof openImap>>;
-	try {
-		session = await openImap({
-			host: box.host,
-			port: box.port,
-			secure: box.secure,
-			user: box.user,
-			password: box.password,
-			folder: box.folder,
-			processedFolder: ''
-		});
-	} catch (e) {
-		await saveImapState(box.id, {
-			status: 'error',
-			message: `Verbindung fehlgeschlagen: ${shortServerError(e)}`
-		});
-		counts.failed++;
-		return counts;
-	}
-	try {
-		let since = box.uidValidity == null ? 0 : box.lastUid;
-		let batch = await session.fetchNew(since, INBOX_FETCH_LIMIT, INBOX_MAX_BYTES);
-		if (box.uidValidity != null && batch.uidValidity !== box.uidValidity && since > 0) {
-			// Server hat die UIDs neu vergeben → von vorn (Doppelimport-Schutz verhindert Duplikate)
-			since = 0;
-			batch = await session.fetchNew(0, INBOX_FETCH_LIMIT, INBOX_MAX_BYTES);
-		}
-		let lastUid = since;
-		let error: string | null = null;
-		const target = { key: box.key, name: box.name, address: box.address };
-		for (const msg of batch.messages) {
-			try {
-				const env = await environment();
-				const result = await importOne(msg, env.dir, env.spam, imported, target);
-				if (result === 'skipped') counts.skipped++;
-				else counts.mails++;
-				lastUid = msg.uid;
-			} catch (e) {
-				counts.failed++;
-				error = `Mail ${msg.uid} nicht übernommen: ${shortServerError(e)}`;
-				break;
-			}
-		}
-		await saveImapState(box.id, {
-			status: error ? 'error' : 'ok',
-			message: error ?? `${counts.mails} neue Mails`,
-			uidValidity: batch.uidValidity,
-			lastUid
-		});
-	} catch (e) {
-		counts.failed++;
-		await saveImapState(box.id, { status: 'error', message: shortServerError(e) });
-	} finally {
-		await session.close().catch(() => undefined);
-	}
-	return counts;
-}
-
 async function runPoll(ctx: RequestContext): Promise<PollResult> {
-	const own = await runOwnMailboxes(ctx);
+	const own = await syncOwnMailboxes(ctx);
 	const cfg = await loadInboxConfig();
 	if (!cfg.enabled) {
 		return {
@@ -432,8 +452,9 @@ async function runPoll(ctx: RequestContext): Promise<PollResult> {
 			skipped: own.skipped,
 			failed: own.failed,
 			message: own.boxes
-				? `${own.mails} Mails aus ${own.boxes} eigenen Postfächern übernommen${own.failed ? `, ${own.failed} Fehler` : ''}`
-				: 'Posteingang ist ausgeschaltet'
+				? `${own.mails} Mails aus ${own.boxes} eigenen Postfächern übernommen${own.failed ? `, ${own.failed} Fehler` : ''}${own.remaining ? `; Erstimport: noch ca. ${own.remaining}` : ''}`
+				: 'Posteingang ist ausgeschaltet',
+			pending: own.remaining > 0
 		};
 	}
 	const catchAll = await runCatchAll(ctx, cfg);
@@ -442,39 +463,10 @@ async function runPoll(ctx: RequestContext): Promise<PollResult> {
 		skipped: catchAll.skipped + own.skipped,
 		failed: catchAll.failed + own.failed,
 		message: own.boxes
-			? `${catchAll.message}; ${own.mails} aus eigenen Postfächern`
-			: catchAll.message
+			? `${catchAll.message}; ${own.mails} aus eigenen Postfächern${own.remaining ? ` (Erstimport: noch ca. ${own.remaining})` : ''}`
+			: catchAll.message,
+		pending: own.remaining > 0
 	};
-}
-
-/** Alle Postfächer mit eigenem IMAP-Server nacheinander (ein Fehler hält die anderen nicht auf) */
-async function runOwnMailboxes(
-	ctx: RequestContext
-): Promise<{ boxes: number; mails: number; skipped: number; failed: number }> {
-	const boxes = await imapMailboxes();
-	const total = { boxes: boxes.length, mails: 0, skipped: 0, failed: 0 };
-	if (!boxes.length) return total;
-	const environment = lazyEnvironment();
-	const imported: ImportedMail[] = [];
-	for (const box of boxes) {
-		const r = await pollOwnMailbox(box, environment, imported);
-		total.mails += r.mails;
-		total.skipped += r.skipped;
-		total.failed += r.failed;
-	}
-	if (imported.length) await notifyNewMail(imported, (await environment()).dir.entries);
-	if (total.mails || total.failed) {
-		await core.audit.logFromContext(ctx, 'messages.inbox.received', {
-			metadata: {
-				mails: total.mails,
-				rows: imported.length,
-				skipped: total.skipped,
-				failed: total.failed,
-				ownServers: true
-			}
-		});
-	}
-	return total;
 }
 
 /** Catch-all-Postfach: Mails den Postfächern zuordnen und danach auf dem Server verschieben */
@@ -560,6 +552,13 @@ export async function cleanupInbox(): Promise<string> {
 			tx,
 			sql`SELECT a.storage_path FROM inbox_attachments a JOIN inbox_messages i ON i.id = a.inbox_message_id
 				WHERE ${expired}`
+		);
+		// Mails mit Server-Ort merken, sonst holte der nächste Abgleich sie erneut (sie liegen ja noch dort)
+		await tx.execute(
+			sql`INSERT INTO imap_skip_uids (mailbox_key, path, uid)
+				SELECT i.mailbox_key, i.imap_path, i.imap_uid FROM inbox_messages i
+				WHERE (${expired}) AND i.imap_path IS NOT NULL AND i.imap_uid > 0
+				ON CONFLICT DO NOTHING`
 		);
 		const gone = await rowsOf(
 			tx,

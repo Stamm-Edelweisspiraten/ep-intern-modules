@@ -25,7 +25,7 @@
 	);
 	const hint = $derived(
 		kind === 'imap'
-			? 'Ruft neue Mails jede Minute direkt in dieses Postfach ab. Die Mails bleiben auf dem Server. Aus = Mails kommen über das Catch-all-Postfach.'
+			? 'Gleicht das ganze Postfach mit allen Ordnern in beide Richtungen ab – es bleibt parallel in jedem Mailprogramm nutzbar. Aus = Mails kommen über das Catch-all-Postfach.'
 			: 'Sendet Mails mit dieser Absenderadresse über den eigenen Server. Aus = Mailserver des Stamms.'
 	);
 
@@ -90,11 +90,6 @@
 				/>
 			</FormField>
 		</div>
-		{#if kind === 'imap'}
-			<FormField label="Ordner" id={id('folder')} hint="Standard: INBOX">
-				<Input id={id('folder')} bind:value={value.folder} autocomplete="off" placeholder="INBOX" />
-			</FormField>
-		{/if}
 		{#if error}
 			<p role="alert" class="text-xs text-destructive">{error}</p>
 		{/if}
