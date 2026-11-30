@@ -193,13 +193,16 @@ export function sanitizeInbound(html: string): { html: string; blockedImages: nu
 }
 
 /** Klartext als HTML (escaped, Zeilenumbrüche bleiben) */
+/** Anfang des HTML, das `textToHtml` erzeugt (= Mail war reiner Text) */
+export const PLAIN_TEXT_HTML_PREFIX = '<div style="white-space: pre-wrap">';
+
 export function textToHtml(text: string): string {
 	const escaped = text
 		.replace(/&/g, '&amp;')
 		.replace(/</g, '&lt;')
 		.replace(/>/g, '&gt;')
 		.replace(/"/g, '&quot;');
-	return `<div style="white-space: pre-wrap">${escaped}</div>`;
+	return `${PLAIN_TEXT_HTML_PREFIX}${escaped}</div>`;
 }
 
 /**

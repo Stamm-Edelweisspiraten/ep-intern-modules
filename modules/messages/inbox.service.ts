@@ -19,8 +19,15 @@ import {
 	userLabel
 } from '$lib/sdk/server';
 import { folderPathOf, mailboxStats } from './folders.service';
-import { inboxDocument, inlineCidImages, neutralizeLinks, quoteForEditor } from './html';
-import { loadInboxConfig } from './inbound.service';
+import {
+	inboxDocument,
+	inlineCidImages,
+	neutralizeLinks,
+	PLAIN_TEXT_HTML_PREFIX,
+	quoteForEditor
+} from './html';
+import { serverMoveMails, serverSetFlags } from './imap-sync.service';
+import { loadInboxConfig, pollSoon } from './inbound.service';
 import { notifyNewMail } from './inbox-notify.service';
 import { isSharedMailbox, prefixedSubject, UNASSIGNED } from './mailbox';
 import {
@@ -28,7 +35,9 @@ import {
 	accessibleMailboxes,
 	loadMailboxDirectory
 } from './mailbox.service';
+import { countDrafts, listCategories } from './organize.service';
 import {
+	ALL_MAILBOXES,
 	BASE_PATH,
 	type ComposeMode,
 	type ComposePrefill,
@@ -45,6 +54,7 @@ import {
 	type MessageStatus,
 	MODULE_ID,
 	PERM_INBOX_MANAGE,
+	type SenderInfo,
 	type ThreadEntry
 } from './schemas';
 
@@ -66,7 +76,31 @@ function snippetOf(text: string): string {
 	return text.replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 
-function summaryOf(r: Row): InboxSummary {
+/** Mail erscheint im Posteingang bzw. Ordner (nicht gelöscht, kein Spam, nicht archiviert, keine Wiedervorlage) */
+export const VISIBLE = sql`i.deleted_at IS NULL AND NOT i.spam AND i.archived_at IS NULL
+	AND (i.snoozed_until IS NULL OR i.snoozed_until <= now())`;
+
+/** Eigene Domains (Postfach-Adressen der Person + Domain der persönlichen Adressen) → „Extern“ */
+async function ownDomainsOf(boxes: AccessibleMailbox[]): Promise<Set<string>> {
+	const own = new Set(boxes.map((b) => b.address.split('@').pop()!.toLowerCase()).filter(Boolean));
+	const s = await core.settings.getMany(['messages.domain', 'core.organization.email']);
+	const d = String(s['messages.domain'] ?? '')
+		.trim()
+		.toLowerCase();
+	if (d) own.add(d);
+	const org = String(s['core.organization.email'] ?? '')
+		.split('@')[1]
+		?.trim()
+		.toLowerCase();
+	if (org) own.add(org);
+	return own;
+}
+const isExternal = (address: string, own: Set<string>) => {
+	const domain = address.split('@').pop()?.toLowerCase() ?? '';
+	return ![...own].some((o) => domain === o || domain.endsWith(`.${o}`));
+};
+
+function summaryOf(r: Row, own: Set<string> = new Set()): InboxSummary {
 	return {
 		id: str(r.id),
 		mailboxKey: str(r.mailbox_key),
@@ -79,7 +113,15 @@ function summaryOf(r: Row): InboxSummary {
 		spam: r.spam === true,
 		answered: r.answered === true || r.answered === 't',
 		deleted: r.deleted_at != null,
-		folderId: strOrNull(r.folder_id)
+		folderId: strOrNull(r.folder_id),
+		archived: r.archived_at != null,
+		starred: r.starred === true || r.starred === 't',
+		snoozedUntil:
+			r.snoozed_until != null && new Date(String(r.snoozed_until)).getTime() > Date.now()
+				? toIso(r.snoozed_until)
+				: null,
+		categoryId: strOrNull(r.category_id),
+		external: own.size > 0 && isExternal(str(r.from_address), own)
 	};
 }
 
@@ -96,7 +138,7 @@ async function unreadCounts(userId: string, keys: string[]): Promise<Map<string,
 		rowsOf(
 			tx,
 			sql`SELECT i.mailbox_key, count(*)::int AS n FROM inbox_messages i
-				WHERE i.mailbox_key IN (${inList(keys)}) AND i.deleted_at IS NULL AND NOT i.spam
+				WHERE i.mailbox_key IN (${inList(keys)}) AND ${VISIBLE}
 					AND NOT EXISTS (SELECT 1 FROM inbox_reads rd WHERE rd.inbox_message_id = i.id AND rd.user_id = ${userId})
 				GROUP BY i.mailbox_key`
 		)
@@ -135,6 +177,9 @@ export async function listMailboxes(ctx: RequestContext): Promise<MailboxesRespo
 	);
 	const canManage = core.permissions.has(ctx, PERM_INBOX_MANAGE);
 	const cfg = await loadInboxConfig();
+	const ownImap = await hasOwnImapMailboxes();
+	// Wer den Posteingang öffnet, bekommt neue Mails sofort (statt bis zu einer Minute später)
+	if (ownImap) pollSoon();
 	let lastPoll: MailboxesResponse['lastPoll'] = null;
 	if (canManage) {
 		const [state] = await mdb().transaction((tx) =>
@@ -156,22 +201,27 @@ export async function listMailboxes(ctx: RequestContext): Promise<MailboxesRespo
 			spamCount: stats.spam.get(b.key) ?? 0
 		})),
 		// Posteingang aktiv: Catch-all an oder mindestens ein Postfach mit eigenem IMAP-Server
-		enabled: cfg.enabled || (await hasOwnImapMailboxes()),
+		enabled: cfg.enabled || ownImap,
 		canManage,
-		lastPoll
+		lastPoll,
+		categories: await listCategories(),
+		canEditCategories: canManage,
+		drafts: await countDrafts(ctx)
 	};
 }
 
 const filterSql = (filter: InboxFilter, userId: string) => {
 	switch (filter) {
 		case 'unread':
-			return sql`i.deleted_at IS NULL AND NOT i.spam AND NOT EXISTS (SELECT 1 FROM inbox_reads rd WHERE rd.inbox_message_id = i.id AND rd.user_id = ${userId})`;
+			return sql`${VISIBLE} AND NOT EXISTS (SELECT 1 FROM inbox_reads rd WHERE rd.inbox_message_id = i.id AND rd.user_id = ${userId})`;
 		case 'spam':
 			return sql`i.deleted_at IS NULL AND i.spam`;
 		case 'trash':
 			return sql`i.deleted_at IS NOT NULL`;
+		case 'archive':
+			return sql`i.deleted_at IS NULL AND NOT i.spam AND i.archived_at IS NOT NULL`;
 		default:
-			return sql`i.deleted_at IS NULL AND NOT i.spam`;
+			return VISIBLE;
 	}
 };
 
@@ -183,20 +233,33 @@ export async function listInbox(
 		mailbox: string;
 		filter: InboxFilter;
 		folder?: string;
+		category?: string;
+		sort?: 'desc' | 'asc';
 		search: string;
 		limit: number;
 		offset: number;
 	}
 ): Promise<InboxListResponse> {
-	const box = await requireBox(ctx, q.mailbox);
+	const boxes = await accessibleMailboxes(ctx);
+	// „Alle Posteingänge“: alle eigenen Postfächer ohne „Nicht zugeordnet“
+	const keys =
+		q.mailbox === ALL_MAILBOXES
+			? boxes.filter((b) => b.key !== UNASSIGNED).map((b) => b.key)
+			: [(await requireBox(ctx, q.mailbox)).key];
+	if (!keys.length) return { items: [], total: 0 };
+	const own = await ownDomainsOf(boxes);
 	const userId = ctx.userId ?? '';
 	const like = `%${escapeLike(q.search.toLowerCase())}%`;
-	// Spam und Papierkorb gelten für das ganze Postfach, sonst Posteingang (ohne Ordner) bzw. ein Ordner
-	const folder = q.folder ?? 'inbox';
-	const postbox = q.filter === 'spam' || q.filter === 'trash';
+	// Spam, Papierkorb, Archiv und Kategorien gelten für das ganze Postfach, sonst Posteingang (ohne Ordner) bzw. ein Ordner
+	const folder = q.mailbox === ALL_MAILBOXES ? 'inbox' : (q.folder ?? 'inbox');
+	const postbox =
+		q.filter === 'spam' || q.filter === 'trash' || q.filter === 'archive' || !!q.category;
 	if (!postbox && folder !== 'inbox') {
 		const [f] = await mdb().transaction((tx) =>
-			rowsOf(tx, sql`SELECT 1 FROM inbox_folders WHERE id = ${folder} AND mailbox_key = ${box.key}`)
+			rowsOf(
+				tx,
+				sql`SELECT 1 FROM inbox_folders WHERE id = ${folder} AND mailbox_key = ${keys[0]!}`
+			)
 		);
 		if (!f) throw errors.notFound('Ordner nicht gefunden');
 	}
@@ -205,21 +268,26 @@ export async function listInbox(
 		: folder === 'inbox'
 			? sql`AND i.folder_id IS NULL`
 			: sql`AND i.folder_id = ${folder}`;
-	const where = sql`i.mailbox_key = ${box.key} AND ${filterSql(q.filter, userId)} ${folderSql}
+	const where = sql`i.mailbox_key IN (${inList(keys)}) AND ${filterSql(q.filter, userId)} ${folderSql}
+		${q.category ? sql`AND i.category_id = ${q.category}` : sql``}
 		${q.search ? sql`AND (lower(i.subject) LIKE ${like} OR lower(i.from_address) LIKE ${like} OR lower(coalesce(i.from_name, '')) LIKE ${like})` : sql``}`;
+	// Nach einer Wiedervorlage steht die Mail wieder oben
+	const at = sql`GREATEST(i.received_at, COALESCE(i.snoozed_until, i.received_at))`;
+	const order = q.sort === 'asc' ? sql`${at} ASC, i.id` : sql`${at} DESC, i.id`;
 	return mdb().transaction(async (tx) => {
 		const rows = await rowsOf(
 			tx,
 			sql`SELECT i.id, i.mailbox_key, i.folder_id, i.from_address, i.from_name, i.subject,
-					left(i.body_text, 400) AS body_text, i.received_at, i.spam, i.deleted_at, ${statusColumns(userId)}
+					left(i.body_text, 400) AS body_text, i.received_at, i.spam, i.deleted_at, i.archived_at,
+					i.starred, i.snoozed_until, i.category_id, ${statusColumns(userId)}
 				FROM inbox_messages i WHERE ${where}
-				ORDER BY i.received_at DESC, i.id LIMIT ${q.limit} OFFSET ${q.offset}`
+				ORDER BY ${order} LIMIT ${q.limit} OFFSET ${q.offset}`
 		);
 		const [t] = await rowsOf(
 			tx,
 			sql`SELECT count(*)::int AS n FROM inbox_messages i WHERE ${where}`
 		);
-		return { items: rows.map(summaryOf), total: Number(t?.n ?? 0) };
+		return { items: rows.map((r) => summaryOf(r, own)), total: Number(t?.n ?? 0) };
 	});
 }
 
@@ -359,6 +427,8 @@ function spamReasonsOf(v: unknown): InboxDetail['spamReasons'] {
 
 export async function getInboxMessage(ctx: RequestContext, id: string): Promise<InboxDetail> {
 	const { row, box } = await loadInboxRow(ctx, id);
+	// Öffnen = gelesen, auch im Mailprogramm (im Hintergrund, das Öffnen soll nicht warten)
+	if (row.imap_path != null && row.imap_seen !== true) void serverSetFlags([id], 'seen', true);
 	const userId = ctx.userId ?? '';
 	const threadId = str(row.thread_id);
 	const data = await mdb().transaction(async (tx) => {
@@ -438,13 +508,15 @@ export async function getInboxMessage(ctx: RequestContext, id: string): Promise<
 			: [];
 	})();
 	return {
-		...summaryOf({ ...row, is_read: true }),
+		...summaryOf({ ...row, is_read: true }, await ownDomainsOf(await accessibleMailboxes(ctx))),
 		mailboxAddress: str(row.mailbox_address),
 		mailboxName: box.name,
 		folderPath,
 		to: addresses(row.to_list),
 		cc: addresses(row.cc_list),
 		replyTo: strOrNull(row.reply_to),
+		// Reine Textmail: direkt als Text anzeigen (ohne Rahmen, im Farbschema der App)
+		plainText: str(row.body_html).startsWith(PLAIN_TEXT_HTML_PREFIX) ? str(row.body_text) : null,
 		// Spam: Links nicht klickbar
 		document: inboxDocument(
 			inlineCidImages(
@@ -483,6 +555,7 @@ export async function setRead(
 	read: boolean
 ): Promise<{ read: boolean }> {
 	await loadInboxRow(ctx, id);
+	await serverSetFlags([id], 'seen', read);
 	const userId = ctx.userId ?? '';
 	await mdb().transaction((tx) =>
 		tx.execute(
@@ -501,6 +574,7 @@ export async function setDeleted(
 	deleted: boolean
 ): Promise<{ deleted: boolean }> {
 	const { box } = await loadInboxRow(ctx, id);
+	await serverMoveMails([id], deleted ? { trash: true } : { restore: true });
 	await mdb().transaction((tx) =>
 		tx.execute(
 			deleted
@@ -682,5 +756,32 @@ export async function composePrefill(
 		replyOf: mode === 'forward' ? null : id,
 		forwardOf: mode === 'forward' ? id : null,
 		attachments
+	};
+}
+
+/** Kontaktspalte: Absender einer Mail und seine letzten Mails in den Postfächern der Person */
+export async function senderInfo(ctx: RequestContext, id: string): Promise<SenderInfo> {
+	const { row } = await loadInboxRow(ctx, id);
+	const boxes = await accessibleMailboxes(ctx);
+	const own = await ownDomainsOf(boxes);
+	const address = str(row.from_address).toLowerCase();
+	const userId = ctx.userId ?? '';
+	const recent = await mdb().transaction((tx) =>
+		rowsOf(
+			tx,
+			sql`SELECT i.id, i.mailbox_key, i.folder_id, i.from_address, i.from_name, i.subject,
+					left(i.body_text, 400) AS body_text, i.received_at, i.spam, i.deleted_at, i.archived_at,
+					i.starred, i.snoozed_until, i.category_id, ${statusColumns(userId)}
+				FROM inbox_messages i
+				WHERE lower(i.from_address) = ${address} AND i.id <> ${id} AND i.deleted_at IS NULL
+					AND i.mailbox_key IN (${inList(boxes.map((b) => b.key))})
+				ORDER BY i.received_at DESC LIMIT 5`
+		)
+	);
+	return {
+		address,
+		name: strOrNull(row.from_name),
+		external: isExternal(address, own),
+		recent: recent.map((r) => summaryOf(r, own))
 	};
 }

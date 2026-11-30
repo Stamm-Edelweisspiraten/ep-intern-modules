@@ -76,7 +76,9 @@ interface StoredServer {
 }
 
 interface StoredImap extends StoredServer {
-	folder: string;
+	trash: string | null;
+	junk: string | null;
+	archive: string | null;
 	lastAt: string | null;
 	status: 'ok' | 'error' | null;
 	message: string | null;
@@ -113,7 +115,9 @@ function imapOf(r: Record<string, unknown>): StoredImap | null {
 	const status = txt(r.imap_status);
 	return {
 		...base,
-		folder: txt(r.imap_folder) || 'INBOX',
+		trash: strOrNull(r.imap_trash),
+		junk: strOrNull(r.imap_junk),
+		archive: strOrNull(r.imap_archive),
 		lastAt: r.imap_last_at ? toIso(r.imap_last_at) : null,
 		status: status === 'ok' || status === 'error' ? status : null,
 		message: strOrNull(r.imap_message)
@@ -267,7 +271,6 @@ async function toDtos(ctx: RequestContext, rows: ExtraRow[]): Promise<ExtraMailb
 					secure: r.imap.secure,
 					user: r.imap.user,
 					hasPassword: !!r.imap.passwordEnc,
-					folder: r.imap.folder,
 					lastAt: r.imap.lastAt,
 					status: r.imap.status,
 					message: r.imap.message
@@ -442,20 +445,28 @@ async function saveServers(
 			!!old &&
 			old.host.toLowerCase() === i.host.toLowerCase() &&
 			old.port === i.port &&
-			old.user === i.user &&
-			old.folder === i.folder;
+			old.user === i.user;
 		await tx.execute(
 			sql`UPDATE extra_mailboxes SET
 					imap_host = ${i?.host ?? null}, imap_port = ${i?.port ?? null}, imap_secure = ${i?.secure ?? null},
 					imap_user = ${i?.user ?? null}, imap_password_enc = ${i ? passwordFor(i, old) : null},
-					imap_folder = ${i?.folder ?? null},
-					imap_uid_validity = CASE WHEN ${sameBox} THEN imap_uid_validity END,
-					imap_last_uid = CASE WHEN ${sameBox} THEN imap_last_uid END,
+					imap_trash = CASE WHEN ${sameBox} THEN imap_trash END,
+					imap_junk = CASE WHEN ${sameBox} THEN imap_junk END,
+					imap_archive = CASE WHEN ${sameBox} THEN imap_archive END,
 					imap_status = CASE WHEN ${sameBox} THEN imap_status END,
 					imap_message = CASE WHEN ${sameBox} THEN imap_message END,
 					imap_last_at = CASE WHEN ${sameBox} THEN imap_last_at END
 				WHERE id = ${id}`
 		);
+		if (!sameBox) {
+			// anderes Postfach: Abgleich beginnt von vorn (Mails werden über die Message-ID wiedererkannt)
+			const key = extraKey(id);
+			await tx.execute(sql`DELETE FROM imap_folder_state WHERE mailbox_key = ${key}`);
+			await tx.execute(
+				sql`UPDATE inbox_messages SET imap_path = NULL, imap_uid = NULL WHERE mailbox_key = ${key}`
+			);
+			await tx.execute(sql`UPDATE inbox_folders SET imap_path = NULL WHERE mailbox_key = ${key}`);
+		}
 	}
 	if (input.smtp !== undefined) {
 		const s = input.smtp;
@@ -496,9 +507,10 @@ export interface ImapMailbox {
 	secure: boolean;
 	user: string;
 	password: string;
-	folder: string;
-	uidValidity: number | null;
-	lastUid: number;
+	/** erkannte Sonderordner des Servers */
+	trash: string | null;
+	junk: string | null;
+	archive: string | null;
 }
 
 /** Postfächer mit eigenem IMAP (und Passwort), am längsten nicht abgerufene zuerst */
@@ -522,25 +534,32 @@ export async function imapMailboxes(): Promise<ImapMailbox[]> {
 			secure: imap.secure,
 			user: imap.user,
 			password: plainPassword(imap.passwordEnc),
-			folder: imap.folder,
-			uidValidity: r.imap_uid_validity == null ? null : Number(r.imap_uid_validity),
-			lastUid: Number(r.imap_last_uid ?? 0)
+			trash: imap.trash,
+			junk: imap.junk,
+			archive: imap.archive
 		};
 	});
 }
 
-/** Stand des Abrufs eines Postfachs merken (`uidValidity`/`lastUid` nur, wenn angegeben) */
+/** Stand des Abgleichs eines Postfachs merken (Sonderordner nur, wenn angegeben) */
 export async function saveImapState(
 	id: string,
-	state: { status: 'ok' | 'error'; message: string; uidValidity?: number; lastUid?: number }
+	state: {
+		status: 'ok' | 'error';
+		message: string;
+		trash?: string | null;
+		junk?: string | null;
+		archive?: string | null;
+	}
 ): Promise<void> {
 	await bestEffort('messages.mailbox.imap-state', () =>
 		mdb().transaction((tx) =>
 			tx.execute(
 				sql`UPDATE extra_mailboxes SET imap_last_at = now(), imap_status = ${state.status},
 						imap_message = ${state.message},
-						imap_uid_validity = COALESCE(${state.uidValidity ?? null}::bigint, imap_uid_validity),
-						imap_last_uid = COALESCE(${state.lastUid ?? null}::bigint, imap_last_uid)
+						imap_trash = CASE WHEN ${state.trash !== undefined} THEN ${state.trash ?? null} ELSE imap_trash END,
+						imap_junk = CASE WHEN ${state.junk !== undefined} THEN ${state.junk ?? null} ELSE imap_junk END,
+						imap_archive = CASE WHEN ${state.archive !== undefined} THEN ${state.archive ?? null} ELSE imap_archive END
 					WHERE id = ${id}`
 			)
 		)
@@ -588,11 +607,11 @@ export async function testMailboxServers(
 				secure: i.secure,
 				user: i.user,
 				password: plainPassword(i.passwordEnc),
-				folder: i.folder,
+				folder: 'INBOX',
 				processedFolder: ''
 			});
 			await session.close().catch(() => undefined);
-			result.imap = { ok: true, message: `Angemeldet, Ordner „${i.folder}“ geöffnet` };
+			result.imap = { ok: true, message: 'Angemeldet, Posteingang geöffnet' };
 		} catch (e) {
 			result.imap = { ok: false, message: shortServerError(e) };
 		}
@@ -636,7 +655,7 @@ export async function deleteExtraMailbox(
 		const moved = await rowsOf(
 			tx,
 			sql`UPDATE inbox_messages SET mailbox_key = ${UNASSIGNED}, folder_id = NULL,
-					unassigned_reason = 'unknown'
+					unassigned_reason = 'unknown', imap_path = NULL, imap_uid = NULL
 				WHERE mailbox_key = ${key} RETURNING id`
 		);
 		if (moved.length) {
@@ -646,6 +665,7 @@ export async function deleteExtraMailbox(
 			);
 		}
 		await tx.execute(sql`DELETE FROM inbox_folders WHERE mailbox_key = ${key}`);
+		await tx.execute(sql`DELETE FROM imap_folder_state WHERE mailbox_key = ${key}`);
 		const aliases = await rowsOf(
 			tx,
 			sql`DELETE FROM mailbox_aliases WHERE target_key = ${key} RETURNING id`

@@ -26,6 +26,13 @@ import {
 	subtreeHeight,
 	wouldCycle
 } from './folders';
+import {
+	serverCreateFolder,
+	serverDeleteFolders,
+	serverMoveMails,
+	serverRenameFolder,
+	serverSetFlags
+} from './imap-sync.service';
 import { isSharedMailbox, UNASSIGNED } from './mailbox';
 import {
 	type AccessibleMailbox,
@@ -100,7 +107,8 @@ export async function mailboxStats(
 					count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM inbox_reads rd
 						WHERE rd.inbox_message_id = i.id AND rd.user_id = ${userId}))::int AS unread
 				FROM inbox_messages i
-				WHERE i.mailbox_key IN (${inList(keys)}) AND i.deleted_at IS NULL AND NOT i.spam
+				WHERE i.mailbox_key IN (${inList(keys)}) AND i.deleted_at IS NULL AND NOT i.spam AND i.archived_at IS NULL
+					AND (i.snoozed_until IS NULL OR i.snoozed_until <= now())
 				GROUP BY i.mailbox_key, i.folder_id`
 		);
 		const spamRows = await rowsOf(
@@ -216,6 +224,12 @@ export async function createFolder(
 		if (isUniqueViolation(e)) throw errors.conflict(NAME_TAKEN);
 		throw e;
 	}
+	try {
+		await serverCreateFolder(box.key, id);
+	} catch (e) {
+		await mdb().transaction((tx) => tx.execute(sql`DELETE FROM inbox_folders WHERE id = ${id}`));
+		throw e;
+	}
 	await core.audit.logFromContext(ctx, 'messages.inbox.folder-created', {
 		target: id,
 		metadata: { shared: isSharedMailbox(box.key), depth }
@@ -263,6 +277,16 @@ export async function updateFolder(
 		if (isUniqueViolation(e)) throw errors.conflict(NAME_TAKEN);
 		throw e;
 	}
+	try {
+		await serverRenameFolder(box.key, id);
+	} catch (e) {
+		await mdb().transaction((tx) =>
+			tx.execute(
+				sql`UPDATE inbox_folders SET name = ${folder.name}, parent_id = ${folder.parentId} WHERE id = ${id}`
+			)
+		);
+		throw e;
+	}
 	await core.audit.logFromContext(ctx, 'messages.inbox.folder-updated', {
 		target: id,
 		metadata: { shared: isSharedMailbox(box.key), renamed: name !== folder.name, moved }
@@ -273,6 +297,11 @@ export async function updateFolder(
 /** Ordner samt Unterordnern löschen; enthaltene Mails gehen zurück in den Posteingang */
 export async function deleteFolder(ctx: RequestContext, id: string): Promise<DeleteFolderResult> {
 	const { box } = await requireFolder(ctx, id);
+	const subtree = await mdb().transaction(async (tx) => [
+		id,
+		...descendantIds(await foldersOfMailbox(tx, box.key), id)
+	]);
+	await serverDeleteFolders(box.key, subtree);
 	const result = await mdb().transaction(async (tx) => {
 		await lockMailbox(tx, box.key);
 		const all = await foldersOfMailbox(tx, box.key);
@@ -337,6 +366,11 @@ export async function moveMails(
 		]);
 	}
 	const ids = mails.map((m) => m.id);
+	if (input.folderId) {
+		const folderId = input.folderId;
+		await mdb().transaction((tx) => requireTargetFolder(tx, key, folderId, 'folderId'));
+	}
+	await serverMoveMails(ids, { folderId: input.folderId });
 	await mdb().transaction(async (tx) => {
 		if (input.folderId) await requireTargetFolder(tx, key, input.folderId, 'folderId');
 		await tx.execute(
@@ -362,6 +396,16 @@ export async function bulkAction(
 	const mails = await loadAccessibleMails(ctx, input.ids);
 	const ids = mails.map((m) => m.id);
 	const userId = ctx.userId ?? '';
+	if (input.action === 'delete') await serverMoveMails(ids, { trash: true });
+	if (input.action === 'restore') await serverMoveMails(ids, { restore: true });
+	if (input.action === 'archive') await serverMoveMails(ids, { archive: true });
+	if (input.action === 'unarchive') await serverMoveMails(ids, { unarchive: true });
+	if (input.action === 'read' || input.action === 'unread') {
+		await serverSetFlags(ids, 'seen', input.action === 'read');
+	}
+	if (input.action === 'star' || input.action === 'unstar') {
+		await serverSetFlags(ids, 'flagged', input.action === 'star');
+	}
 	await mdb().transaction(async (tx) => {
 		switch (input.action) {
 			case 'read':
@@ -386,6 +430,23 @@ export async function bulkAction(
 			case 'restore':
 				await tx.execute(
 					sql`UPDATE inbox_messages SET deleted_at = NULL, deleted_by = NULL WHERE id IN (${inList(ids)})`
+				);
+				break;
+			case 'archive':
+				await tx.execute(
+					sql`UPDATE inbox_messages SET archived_at = now(), snoozed_until = NULL
+						WHERE id IN (${inList(ids)}) AND archived_at IS NULL`
+				);
+				break;
+			case 'unarchive':
+				await tx.execute(
+					sql`UPDATE inbox_messages SET archived_at = NULL WHERE id IN (${inList(ids)})`
+				);
+				break;
+			case 'star':
+			case 'unstar':
+				await tx.execute(
+					sql`UPDATE inbox_messages SET starred = ${input.action === 'star'} WHERE id IN (${inList(ids)})`
 				);
 				break;
 		}
@@ -491,4 +552,52 @@ export async function folderDetails(
 		createdByName: names && createdBy ? userLabel(names, createdBy) : null,
 		access
 	};
+}
+
+/** Wiedervorlage: bis `until` aus dem Posteingang ausgeblendet, danach wieder oben (`null` = aufheben) */
+export async function snoozeMails(
+	ctx: RequestContext,
+	input: { ids: string[]; until: string | null }
+): Promise<{ changed: number }> {
+	const mails = await loadAccessibleMails(ctx, input.ids);
+	if (input.until && new Date(input.until).getTime() <= Date.now()) {
+		throw errors.validation([
+			{ path: ['until'], message: 'Bitte einen Zeitpunkt in der Zukunft wählen' }
+		]);
+	}
+	const ids = mails.map((m) => m.id);
+	await mdb().transaction(async (tx) => {
+		await tx.execute(
+			sql`UPDATE inbox_messages SET snoozed_until = ${input.until}::timestamptz WHERE id IN (${inList(ids)})`
+		);
+		// wieder vorgelegt = für die Person ungelesen
+		if (input.until) {
+			await tx.execute(
+				sql`DELETE FROM inbox_reads WHERE user_id = ${ctx.userId ?? ''} AND inbox_message_id IN (${inList(ids)})`
+			);
+		}
+	});
+	return { changed: ids.length };
+}
+
+/** Kategorie setzen bzw. entfernen (gemeinsam für alle mit Zugriff auf das Postfach) */
+export async function categorizeMails(
+	ctx: RequestContext,
+	input: { ids: string[]; categoryId: string | null }
+): Promise<{ changed: number }> {
+	const mails = await loadAccessibleMails(ctx, input.ids);
+	const ids = mails.map((m) => m.id);
+	await mdb().transaction(async (tx) => {
+		if (input.categoryId) {
+			const [c] = await rowsOf(
+				tx,
+				sql`SELECT 1 FROM inbox_categories WHERE id = ${input.categoryId}`
+			);
+			if (!c) throw errors.validation([{ path: ['categoryId'], message: 'Unbekannte Kategorie' }]);
+		}
+		await tx.execute(
+			sql`UPDATE inbox_messages SET category_id = ${input.categoryId} WHERE id IN (${inList(ids)})`
+		);
+	});
+	return { changed: ids.length };
 }

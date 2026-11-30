@@ -145,8 +145,8 @@ export const INBOX_TRASH_DAYS = 30;
 export const INBOX_SPAM_DAYS = 30;
 /** Größere Mails werden nur angeschnitten übernommen (Kopf + Anfang, ohne Anhänge) */
 export const INBOX_MAX_BYTES = 25 * 1024 * 1024;
-/** Mails je Abruf (der Rest folgt beim nächsten Lauf) */
-export const INBOX_FETCH_LIMIT = 50;
+/** Mails je Abruf des Catch-all-Postfachs (der Rest folgt beim nächsten Lauf) */
+export const INBOX_FETCH_LIMIT = 200;
 /** Länge des Inhalts in Benachrichtigungen */
 export const NOTIFY_TEXT_MAX = 4000;
 /** Eingebettete Bilder (cid) bis zu dieser Größe werden in der Ansicht angezeigt */
@@ -224,7 +224,7 @@ export const listQuery = z.object({
 	offset: z.coerce.number().int().min(0).default(0)
 });
 
-export const INBOX_FILTERS = ['all', 'unread', 'spam', 'trash'] as const;
+export const INBOX_FILTERS = ['all', 'unread', 'spam', 'trash', 'archive'] as const;
 export type InboxFilter = (typeof INBOX_FILTERS)[number];
 /**
  * Ansicht im Ordnerbaum eines Postfachs: Posteingang (`inbox`), ein eigener Ordner (ID), „Gesendet“
@@ -254,9 +254,16 @@ export const mailboxKey = z
 	.max(400)
 	.regex(MAILBOX_KEY_PATTERN, 'Unbekanntes Postfach');
 
+/** Alle Posteingänge der Person zusammen (ohne „Nicht zugeordnet“) */
+export const ALL_MAILBOXES = 'all';
+
 export const inboxListQuery = z.object({
-	mailbox: mailboxKey,
+	mailbox: z.union([z.literal(ALL_MAILBOXES), mailboxKey]),
 	filter: z.enum(INBOX_FILTERS).default('all'),
+	/** Nur Mails dieser Kategorie (postfachweit, ohne Ordner) */
+	category: z.string().trim().min(1).max(40).optional(),
+	/** `desc` = neueste zuerst */
+	sort: z.enum(['desc', 'asc']).default('desc'),
 	/** `inbox` = Mails ohne Ordner, sonst Ordner-ID (bei Spam/Papierkorb ohne Wirkung) */
 	folder: z.union([z.literal('inbox'), z.uuid()]).default('inbox'),
 	search: z.string().trim().max(100).default(''),
@@ -311,9 +318,73 @@ export const detailsQuery = z.object({
 	folder: z.uuid().optional()
 });
 
-export const BULK_ACTIONS = ['read', 'unread', 'delete', 'restore'] as const;
+export const BULK_ACTIONS = [
+	'read',
+	'unread',
+	'delete',
+	'restore',
+	'archive',
+	'unarchive',
+	'star',
+	'unstar'
+] as const;
 export type BulkAction = (typeof BULK_ACTIONS)[number];
 export const bulkInput = z.object({ ids: mailIds, action: z.enum(BULK_ACTIONS) });
+
+/** Wiedervorlage: bis dahin aus dem Posteingang ausgeblendet (`null` = aufheben) */
+export const snoozeInput = z.object({
+	ids: mailIds,
+	until: z.iso.datetime({ offset: true }).nullable()
+});
+/** Kategorie setzen (`null` = entfernen) */
+export const categoryInput = z.object({
+	ids: mailIds,
+	categoryId: z.string().trim().min(1).max(40).nullable()
+});
+
+// --- Kategorien und Entwürfe ----------------------------------------------------------------------
+
+export const MAX_CATEGORIES = 20;
+export interface InboxCategory {
+	id: string;
+	name: string;
+	/** `#rrggbb` */
+	color: string;
+}
+export const categoriesInput = z.object({
+	categories: z
+		.array(
+			z.object({
+				/** fehlt = neue Kategorie */
+				id: z.string().trim().min(1).max(40).optional(),
+				name: z.string().trim().min(1, 'Bitte einen Namen eingeben').max(40),
+				color: z.string().regex(/^#[0-9a-f]{6}$/, 'Ungültige Farbe')
+			})
+		)
+		.max(MAX_CATEGORIES, `Höchstens ${MAX_CATEGORIES} Kategorien`)
+});
+
+/** Formularstand eines Entwurfs (Felder wie `sendInput`, alle optional) */
+export const draftInput = z.object({
+	subject: z.string().max(200).default(''),
+	data: z
+		.record(z.string(), z.unknown())
+		.refine((d) => JSON.stringify(d).length <= 600_000, 'Entwurf zu groß')
+});
+export interface MessageDraft {
+	id: string;
+	subject: string;
+	data: Record<string, unknown>;
+	updatedAt: string;
+}
+
+/** Absender einer Mail mit seinen letzten Mails (Kontaktspalte) */
+export interface SenderInfo {
+	address: string;
+	name: string | null;
+	external: boolean;
+	recent: InboxSummary[];
+}
 
 /** „Spam“ / „Kein Spam“ für markierte Mails; `remember` = Absender auf die Sperr- bzw. Vertrauensliste */
 export const spamMarkInput = z.object({
@@ -539,6 +610,11 @@ export interface MailboxesResponse {
 	canManage: boolean;
 	/** Letzter Abruf (ISO) und dessen Ergebnis, nur mit `canManage` */
 	lastPoll: { at: string | null; status: string | null; message: string | null } | null;
+	categories: InboxCategory[];
+	/** Kategorien ändern (`messages.inbox.manage`) */
+	canEditCategories: boolean;
+	/** Eigene Entwürfe */
+	drafts: number;
 }
 
 export interface InboxAddress {
@@ -562,6 +638,13 @@ export interface InboxSummary {
 	deleted: boolean;
 	/** Ordner der Mail; `null` = Posteingang */
 	folderId: string | null;
+	archived: boolean;
+	starred: boolean;
+	/** Wiedervorlage bis (ISO), sonst `null` */
+	snoozedUntil: string | null;
+	categoryId: string | null;
+	/** Absender gehört nicht zu den eigenen Domains */
+	external: boolean;
 }
 
 export interface SpamReasonInfo {
@@ -625,6 +708,8 @@ export interface InboxDetail extends InboxSummary {
 	replyTo: string | null;
 	/** Vollständiges, bereinigtes HTML-Dokument für `<iframe srcdoc sandbox>` */
 	document: string;
+	/** Text einer reinen Textmail (dann ohne Rahmen angezeigt), sonst `null` */
+	plainText: string | null;
 	authResult: 'pass' | 'fail' | 'none';
 	/** Punkte der Spam-Bewertung (`null` = vor der eigenen Erkennung importiert) */
 	spamScore: number | null;
@@ -685,6 +770,8 @@ export interface PollResult {
 	skipped: number;
 	failed: number;
 	message: string;
+	/** Erstimport eines Postfachs läuft noch (der nächste Durchgang startet sofort) */
+	pending?: boolean;
 }
 
 // --- Zusätzliche Postfächer und Weiterleitungen (Verwaltung) ---------------------------------
@@ -753,15 +840,7 @@ const serverFields = {
 export const imapServerInput = z
 	.object({
 		...serverFields,
-		user: z.string().trim().min(1, 'Bitte den Benutzer eingeben').max(254),
-		folder: z
-			.string()
-			.trim()
-			.max(100)
-			// biome-ignore lint/suspicious/noControlCharactersInRegex: Steuerzeichen werden bewusst erkannt
-			.regex(/^[^\u0000-\u001f\u007f*%"\\]*$/, 'Ungültiger Ordnername')
-			.default('INBOX')
-			.transform((v) => v || 'INBOX')
+		user: z.string().trim().min(1, 'Bitte den Benutzer eingeben').max(254)
 	})
 	.strict();
 export type ImapServerInput = z.infer<typeof imapServerInput>;
@@ -850,8 +929,7 @@ export interface ExtraMailboxServer {
 }
 
 export interface ExtraMailboxImap extends ExtraMailboxServer {
-	folder: string;
-	/** letzter Abruf */
+	/** letzter Abgleich */
 	lastAt: string | null;
 	status: 'ok' | 'error' | null;
 	message: string | null;

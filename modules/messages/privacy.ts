@@ -36,6 +36,7 @@ export const onUserDeleted: ModuleDefinition['onUserDeleted'] = async (tx, { use
 	await tx.execute(sql`DELETE FROM inbox_folders WHERE mailbox_key = ${key}`);
 	await tx.execute(sql`UPDATE inbox_folders SET created_by = NULL WHERE created_by = ${userId}`);
 	await tx.execute(sql`DELETE FROM inbox_reads WHERE user_id = ${userId}`);
+	await tx.execute(sql`DELETE FROM message_drafts WHERE user_id = ${userId}`);
 	await tx.execute(sql`DELETE FROM inbox_notification_prefs WHERE user_id = ${userId}`);
 	await tx.execute(sql`UPDATE inbox_messages SET deleted_by = NULL WHERE deleted_by = ${userId}`);
 	await tx.execute(
@@ -94,7 +95,13 @@ async function run(subject: DataSubject): Promise<Record<string, unknown> | null
 			sql`SELECT mailbox_key, event, enabled FROM inbox_notification_prefs
 				WHERE user_id = ${userId} ORDER BY mailbox_key, event`
 		);
-		if (!sent.length && !inbox.length && !folders.length && !prefs.length) return null;
+		const drafts = await rowsOf(
+			tx,
+			sql`SELECT id, subject, updated_at FROM message_drafts WHERE user_id = ${userId} ORDER BY updated_at, id`
+		);
+		if (!sent.length && !inbox.length && !folders.length && !prefs.length && !drafts.length) {
+			return null;
+		}
 		return {
 			sentMessages: sent.map((r) => ({
 				id: String(r.id),
@@ -118,6 +125,11 @@ async function run(subject: DataSubject): Promise<Record<string, unknown> | null
 				parentId: r.parent_id == null ? null : String(r.parent_id),
 				name: String(r.name),
 				createdAt: toIso(r.created_at)
+			})),
+			drafts: drafts.map((r) => ({
+				id: String(r.id),
+				subject: String(r.subject),
+				updatedAt: toIso(r.updated_at)
 			})),
 			notificationPreferences: prefs.map((r) => ({
 				mailbox: String(r.mailbox_key),
