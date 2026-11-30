@@ -336,6 +336,13 @@ Zusatzpostfächer erweitern** (keine zweite Konten-Verwaltung); ohne Zugangsdate
   (Catch-all | IMAP-Host mit Status/letztem Abruf im Tooltip | SMTP-Host).
 - **Audit**: `messages.mailbox.created` (+ `imap`, `smtp` als Flags), `messages.mailbox.updated` (+ `serverChanged`), `messages.mailbox.tested` (`imap`/`smtp` ok),
   `messages.inbox.received` mit `ownServers: true` – keine Hosts/Benutzer/Adressen.
+- **Design wie ein Mailprogramm** (2026-11-30, Nutzerwunsch nach einer Referenz-App): Posteingang ist `fullBleedRoutes: ['']` (volle Höhe/Breite,
+  ohne Seitenkopf/Reiter). Linke Spalte (ab `lg`): „Neue Nachricht“, Ordnerbaum, unten „Alle gesendeten Nachrichten“, „Jetzt abrufen“, „Spam-Schutz“,
+  „Postfächer verwalten“, „Tastenkürzel“. Liste: Pfad + Ordnername als `h1`, „N ungelesen“, Suche mit `/`-Hinweis, Alle | Ungelesen, randlose Zeilen
+  (Initialen; Checkbox beim Überfahren/Fokus/Auswahl und auf Touch-Geräten an derselben Stelle; Punkt für ungelesen). Lesebereich immer da (Hinweis
+  „Wähle links eine Nachricht aus“): Aktionsleiste (Löschen, Spam, Verschieben, Ungelesen · Antworten), großer Betreff, Absender-Zeile mit
+  „Details anzeigen“, **reine Textmails direkt als Text** (`InboxDetail.plainText`, erkannt an `PLAIN_TEXT_HTML_PREFIX` aus `textToHtml`), HTML-Mails
+  weiter im `<iframe sandbox>`, Anhänge als Kacheln, Schnellantwort-Leiste „Antworten an … | Allen antworten | Weiterleiten“, Verlauf.
 - **Oberfläche**: Posteingang ab `xl` (80rem) mit **drei Spalten** Baum | Liste | Lesebereich (`?mail=<id>` in der URL); der Lesebereich bettet
   `InboxMessagePage` (`embedded`, Rückrufe `onleave`/`onchanged`/`oncompose`/`onopen`) bzw. `ComposePage` (`embedded`, `query`, `onclose`/`onsent`) ein –
   „Neue Nachricht“, Antworten und Weiterleiten öffnen dort, schmaler weiter als eigene Seite. **Kompakte Liste** statt Tabelle (Initialen, Ungelesen-Punkt,

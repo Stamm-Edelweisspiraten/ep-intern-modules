@@ -625,6 +625,8 @@ export interface InboxDetail extends InboxSummary {
 	replyTo: string | null;
 	/** Vollständiges, bereinigtes HTML-Dokument für `<iframe srcdoc sandbox>` */
 	document: string;
+	/** Text einer reinen Textmail (dann ohne Rahmen angezeigt), sonst `null` */
+	plainText: string | null;
 	authResult: 'pass' | 'fail' | 'none';
 	/** Punkte der Spam-Bewertung (`null` = vor der eigenen Erkennung importiert) */
 	spamScore: number | null;

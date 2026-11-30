@@ -1,7 +1,7 @@
 <script lang="ts">
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
+	import ChevronDown from '@lucide/svelte/icons/chevron-down';
 	import Download from '@lucide/svelte/icons/download';
-	import Ellipsis from '@lucide/svelte/icons/ellipsis';
 	import Eye from '@lucide/svelte/icons/eye';
 	import FolderInput from '@lucide/svelte/icons/folder-input';
 	import Forward from '@lucide/svelte/icons/forward';
@@ -23,14 +23,11 @@
 		ErrorState,
 		FormField,
 		LoadingState,
-		PageHeader,
 		PageTitle
 	} from '$lib/components/layout';
 	import { Alert, AlertDescription } from '$lib/components/ui/alert';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
-	import * as Card from '$lib/components/ui/card';
-	import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
 	import { SelectField } from '$lib/components/ui/select-field';
 	import { apiFetch } from '$lib/sdk/client';
 	import { refreshNavBadges } from '$lib/sdk/client/nav-badges.svelte';
@@ -43,7 +40,7 @@
 		MailboxInfo,
 		SpamMarkResult
 	} from '../schemas';
-	import { BASE, errorText, formatDateTime, formatSize } from './helpers';
+	import { BASE, errorText, formatDateTime, formatSize, initialsOf } from './helpers';
 	import MoveToFolderDialog from './MoveToFolderDialog.svelte';
 
 	let {
@@ -75,6 +72,7 @@
 	let loadError = $state('');
 	let busy = $state(false);
 	let confirmDelete = $state(false);
+	let detailsOpen = $state(false);
 
 	let inFlight = false;
 	async function load() {
@@ -262,20 +260,25 @@
 	<PageTitle title={mail?.subject || 'Nachricht'} />
 {/if}
 
-{#snippet composeButton(
-	query: string,
-	variant: 'default' | 'outline',
-	Icon: typeof Reply,
-	text: string
-)}
-	{#if oncompose}
-		<Button {variant} onclick={() => oncompose(query)}><Icon class="size-4" /> {text}</Button>
-	{:else}
-		<Button {variant} href={`${BASE}/new?${query}`}><Icon class="size-4" /> {text}</Button>
-	{/if}
+<!-- Aktion in der Leiste: Text-Knopf, schmal nur als Symbol -->
+{#snippet barButton(Icon: typeof Reply, text: string, run: () => void, destructive = false)}
+	<Button
+		variant="ghost"
+		size="sm"
+		class={cn(
+			'text-muted-foreground hover:text-foreground',
+			destructive && 'hover:text-destructive'
+		)}
+		onclick={run}
+		disabled={busy}
+		title={text}
+	>
+		<Icon class="size-4" />
+		<span class="hidden sm:inline">{text}</span>
+	</Button>
 {/snippet}
 
-<div class={embedded ? 'space-y-4' : 'space-y-6'}>
+<div class={cn('flex min-h-0 flex-col', embedded ? 'h-full' : 'space-y-4')}>
 	{#if !embedded}
 		<a
 			href={backHref}
@@ -287,283 +290,359 @@
 	{/if}
 
 	{#if loading}
-		<LoadingState label="Lädt …" rows={5} />
+		<div class="p-6"><LoadingState label="Lädt …" rows={5} /></div>
 	{:else if loadError || !mail}
-		<ErrorState message={loadError || 'Nachricht nicht gefunden.'} onretry={load} />
+		<div class="p-6">
+			<ErrorState message={loadError || 'Nachricht nicht gefunden.'} onretry={load} />
+		</div>
 	{:else}
-		{#snippet headerActions()}
-			{#if mail}
-				{#if mail.canReply && !mail.deleted && !mail.spam}
-					{@render composeButton(`reply=${mail.id}`, 'default', Reply, 'Antworten')}
-					{#if recipientCount > 1}
-						{@render composeButton(
-							`reply=${mail.id}&mode=reply-all`,
-							'outline',
-							ReplyAll,
-							'Allen antworten'
-						)}
-					{/if}
-					{@render composeButton(`forward=${mail.id}`, 'outline', Forward, 'Weiterleiten')}
-				{/if}
-				{#if mail.spam && !mail.deleted}
-					<Button variant="outline" onclick={() => setSpam(false)} disabled={busy}>
-						<ShieldCheck class="size-4" /> Kein Spam
-					</Button>
-				{/if}
-				{#if mail.deleted}
-					<Button variant="outline" onclick={restore} disabled={busy}>
-						<Undo2 class="size-4" /> Wiederherstellen
-					</Button>
+		{@const first = (mail.from.name ?? mail.from.address).split(/[\s@]/)[0]}
+		{@const canAnswer = mail.canReply && !mail.deleted && !mail.spam}
+		{@const mailId = mail.id}
+		<!-- Aktionsleiste -->
+		<div
+			class={cn(
+				'flex min-h-12 shrink-0 flex-wrap items-center gap-0.5 border-b bg-background/95 px-3 py-1.5 backdrop-blur',
+				embedded ? 'sticky top-0 z-10' : 'rounded-lg border'
+			)}
+			role="toolbar"
+			aria-label="Aktionen für die Nachricht"
+		>
+			{#if mail.deleted}
+				{@render barButton(Undo2, 'Wiederherstellen', restore)}
+			{:else}
+				{@render barButton(Trash2, 'Löschen', () => (confirmDelete = true), true)}
+				{#if mail.spam}
+					{@render barButton(ShieldCheck, 'Kein Spam', () => setSpam(false))}
 				{:else}
-					<DropdownMenu.Root>
-						<DropdownMenu.Trigger>
-							{#snippet child({ props })}
-								<Button {...props} variant="outline" size="icon" aria-label="Weitere Aktionen">
-									<Ellipsis class="size-4" />
-								</Button>
-							{/snippet}
-						</DropdownMenu.Trigger>
-						<DropdownMenu.Content align="end">
-							<DropdownMenu.Item onSelect={markUnread} disabled={busy}>
-								<Mail class="size-4" /> Als ungelesen markieren
-							</DropdownMenu.Item>
-							{#if mail.mailboxKey !== 'unassigned' && !mail.spam}
-								<DropdownMenu.Item onSelect={openMove} disabled={busy}>
-									<FolderInput class="size-4" /> Verschieben nach …
-								</DropdownMenu.Item>
-							{/if}
-							{#if !mail.spam}
-								<DropdownMenu.Item onSelect={() => setSpam(true)} disabled={busy}>
-									<ShieldAlert class="size-4" /> Spam
-								</DropdownMenu.Item>
-							{/if}
-							<DropdownMenu.Separator />
-							<DropdownMenu.Item
-								class="text-destructive"
-								onSelect={() => (confirmDelete = true)}
-								disabled={busy}
-							>
-								<Trash2 class="size-4" /> In den Papierkorb
-							</DropdownMenu.Item>
-						</DropdownMenu.Content>
-					</DropdownMenu.Root>
+					{@render barButton(ShieldAlert, 'Spam', () => setSpam(true))}
+				{/if}
+				{#if mail.mailboxKey !== 'unassigned' && !mail.spam}
+					{@render barButton(FolderInput, 'Verschieben', openMove)}
+				{/if}
+				{@render barButton(Mail, 'Ungelesen', markUnread)}
+			{/if}
+			<span class="ml-auto flex items-center gap-1">
+				{#if canAnswer}
+					{#if oncompose}
+						<Button size="sm" variant="outline" onclick={() => oncompose(`reply=${mailId}`)}>
+							<Reply class="size-4" /> Antworten
+						</Button>
+					{:else}
+						<Button size="sm" variant="outline" href={`${BASE}/new?reply=${mail.id}`}>
+							<Reply class="size-4" /> Antworten
+						</Button>
+					{/if}
 				{/if}
 				{#if embedded && onleave}
-					<Button variant="ghost" size="icon" aria-label="Lesebereich schließen" onclick={onleave}>
+					<Button
+						variant="ghost"
+						size="icon-sm"
+						aria-label="Lesebereich schließen"
+						onclick={onleave}
+					>
 						<X class="size-4" />
 					</Button>
 				{/if}
-			{/if}
-		{/snippet}
-		{#if embedded}
-			<div class="flex flex-wrap items-start justify-between gap-3">
-				<h2 class="min-w-0 text-section break-words">{mail.subject || '(kein Betreff)'}</h2>
-				<div class="flex flex-wrap items-center gap-2">{@render headerActions()}</div>
-			</div>
-		{:else}
-			<PageHeader title={mail.subject || '(kein Betreff)'}>
-				{#snippet actions()}
-					{@render headerActions()}
-				{/snippet}
-			</PageHeader>
-		{/if}
+			</span>
+		</div>
 
-		{#if mail.mailboxKey === 'unassigned'}
-			<Card.Root class="overflow-visible">
-				<Card.Header>
-					<Card.Title level={2}>Nicht zugeordnet</Card.Title>
-					<Card.Description>
-						{mail.unassignedReason === 'ambiguous'
-							? `Die Adresse ${mail.mailboxAddress} passt zu mehreren Personen (gleicher Name).`
-							: `Zu ${mail.mailboxAddress || 'dieser Adresse'} gibt es kein Postfach.`}
-						Ordne die Nachricht einem Postfach zu – die Berechtigten werden dann benachrichtigt.
-					</Card.Description>
-				</Card.Header>
-				<Card.Content class="flex flex-wrap items-end gap-3">
-					<div class="min-w-64 flex-1">
-						<FormField label="Postfach" id="assign-target">
-							<SelectField
-								id="assign-target"
-								label="Postfach"
-								options={targets}
-								bind:value={target}
-								placeholder="Postfach wählen …"
+		<article class={cn('mx-auto w-full max-w-3xl space-y-5', embedded && 'px-6 py-6')}>
+			<!-- Betreff und Absender -->
+			<header class="space-y-4">
+				{#if embedded}
+					<h2 class="text-2xl font-semibold tracking-tight break-words">
+						{mail.subject || '(kein Betreff)'}
+					</h2>
+				{:else}
+					<h1 class="text-2xl font-semibold tracking-tight break-words">
+						{mail.subject || '(kein Betreff)'}
+					</h1>
+				{/if}
+				<div class="flex items-start gap-3">
+					<span
+						class="flex size-10 shrink-0 items-center justify-center rounded-full bg-muted text-sm font-medium text-muted-foreground"
+						aria-hidden="true"
+					>
+						{initialsOf(mail.from.name ?? mail.from.address)}
+					</span>
+					<div class="min-w-0 flex-1 text-sm">
+						<div class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+							<span class="font-semibold">{mail.from.name ?? mail.from.address}</span>
+							{#if mail.authResult === 'fail'}
+								<Badge variant="warning" class="gap-1">
+									<ShieldAlert class="size-3" /> Absender nicht bestätigt
+								</Badge>
+							{/if}
+							<time
+								class="ml-auto text-xs text-muted-foreground tabular-nums"
+								datetime={mail.receivedAt}
+							>
+								{formatDateTime(mail.receivedAt)}
+							</time>
+						</div>
+						<p class="truncate text-muted-foreground">
+							{mail.from.address} → {mail.to.map((a) => a.name ?? a.address).join(', ') || '–'}
+						</p>
+						<button
+							type="button"
+							class="focus-ring mt-1 inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground"
+							aria-expanded={detailsOpen}
+							onclick={() => (detailsOpen = !detailsOpen)}
+						>
+							<ChevronDown
+								class={cn('size-3.5 transition-transform', detailsOpen && 'rotate-180')}
+								aria-hidden="true"
 							/>
-						</FormField>
+							{detailsOpen ? 'Details ausblenden' : 'Details anzeigen'}
+						</button>
+						{#if detailsOpen}
+							<dl
+								class="mt-2 grid gap-x-4 gap-y-1 rounded-lg bg-muted/50 p-3 text-xs sm:grid-cols-[7rem_minmax(0,1fr)]"
+							>
+								<dt class="text-muted-foreground">Von</dt>
+								<dd class="break-words">{label(mail.from)}</dd>
+								<dt class="text-muted-foreground">An</dt>
+								<dd class="break-words">{mail.to.map(label).join(', ') || '–'}</dd>
+								{#if mail.cc.length}
+									<dt class="text-muted-foreground">Cc</dt>
+									<dd class="break-words">{mail.cc.map(label).join(', ')}</dd>
+								{/if}
+								{#if mail.replyTo && mail.replyTo !== mail.from.address}
+									<dt class="text-muted-foreground">Antwort an</dt>
+									<dd class="break-words">{mail.replyTo}</dd>
+								{/if}
+								<dt class="text-muted-foreground">Postfach</dt>
+								<dd class="break-words">
+									{mail.mailboxName}{mail.mailboxAddress ? ` (${mail.mailboxAddress})` : ''}
+								</dd>
+								{#if mail.folderPath.length}
+									<dt class="text-muted-foreground">Ordner</dt>
+									<dd class="break-words">{mail.folderPath.map((f) => f.name).join(' › ')}</dd>
+								{/if}
+							</dl>
+						{/if}
 					</div>
-					<Button onclick={assign} disabled={!target || busy}>
-						<Send class="size-4" /> Zuordnen
-					</Button>
-				</Card.Content>
-			</Card.Root>
-		{/if}
+				</div>
+			</header>
 
-		{#if mail.spam}
-			{@const reasons = mail.spamReasons.filter((r) => r.points > 0 || r.code === 'blocked')}
-			<Alert variant="warning">
-				<ShieldAlert />
-				<AlertDescription>
-					<p>
-						{SPAM_SOURCE_TEXT[mail.spamSource ?? 'server']} Links sind deaktiviert; Anhänge nur
-						öffnen, wenn du den Absender kennst. Mit „Kein Spam“ kommt der Absender auf die
-						Vertrauensliste.
-					</p>
-					{#if reasons.length && mail.spamSource !== 'user'}
-						<ul class="mt-2 list-disc space-y-0.5 pl-5">
-							{#each reasons as r (r.code)}
-								<li>{r.label}</li>
-							{/each}
-						</ul>
-					{/if}
-					<p class="mt-2 text-xs">Spam wird nach 30 Tagen automatisch gelöscht.</p>
-				</AlertDescription>
-			</Alert>
-		{/if}
-		{#if mail.deleted}
-			<Alert variant="info">
-				<AlertDescription>
-					Diese Nachricht liegt im Papierkorb und wird nach 30 Tagen gelöscht.
-				</AlertDescription>
-			</Alert>
-		{/if}
-		{#if mail.replies.length}
-			<Alert variant="success">
-				<AlertDescription>
+			{#if mail.mailboxKey === 'unassigned'}
+				<div class="space-y-3 rounded-lg border p-4">
+					<div class="space-y-1">
+						<h3 class="font-semibold">Nicht zugeordnet</h3>
+						<p class="text-sm text-muted-foreground">
+							{mail.unassignedReason === 'ambiguous'
+								? `Die Adresse ${mail.mailboxAddress} passt zu mehreren Personen (gleicher Name).`
+								: `Zu ${mail.mailboxAddress || 'dieser Adresse'} gibt es kein Postfach.`}
+							Ordne die Nachricht einem Postfach zu – die Berechtigten werden dann benachrichtigt.
+						</p>
+					</div>
+					<div class="flex flex-wrap items-end gap-3">
+						<div class="min-w-64 flex-1">
+							<FormField label="Postfach" id="assign-target">
+								<SelectField
+									id="assign-target"
+									label="Postfach"
+									options={targets}
+									bind:value={target}
+									placeholder="Postfach wählen …"
+								/>
+							</FormField>
+						</div>
+						<Button onclick={assign} disabled={!target || busy}>
+							<Send class="size-4" /> Zuordnen
+						</Button>
+					</div>
+				</div>
+			{/if}
+
+			{#if mail.spam}
+				{@const reasons = mail.spamReasons.filter((r) => r.points > 0 || r.code === 'blocked')}
+				<Alert variant="warning">
+					<ShieldAlert />
+					<AlertDescription>
+						<p>
+							{SPAM_SOURCE_TEXT[mail.spamSource ?? 'server']} Links sind deaktiviert; Anhänge nur
+							öffnen, wenn du den Absender kennst. Mit „Kein Spam“ kommt der Absender auf die
+							Vertrauensliste.
+						</p>
+						{#if reasons.length && mail.spamSource !== 'user'}
+							<ul class="mt-2 list-disc space-y-0.5 pl-5">
+								{#each reasons as r (r.code)}
+									<li>{r.label}</li>
+								{/each}
+							</ul>
+						{/if}
+						<p class="mt-2 text-xs">Spam wird nach 30 Tagen automatisch gelöscht.</p>
+					</AlertDescription>
+				</Alert>
+			{/if}
+			{#if mail.deleted}
+				<Alert variant="info">
+					<AlertDescription>
+						Diese Nachricht liegt im Papierkorb und wird nach 30 Tagen gelöscht.
+					</AlertDescription>
+				</Alert>
+			{/if}
+			{#if mail.replies.length}
+				<p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+					<Reply class="size-3.5" aria-hidden="true" />
 					{#each mail.replies as r, i (r.messageId)}
 						{i ? ' · ' : ''}
-						<a class="underline" href={`${BASE}/${r.messageId}`}>
+						<a class="underline hover:text-foreground" href={`${BASE}/${r.messageId}`}>
 							{r.kind === 'reply' ? 'Beantwortet' : 'Weitergeleitet'} von {r.byName} am
 							{formatDateTime(r.at)}
 						</a>
 					{/each}
-				</AlertDescription>
-			</Alert>
-		{/if}
+				</p>
+			{/if}
+			{#if mail.authResult === 'fail'}
+				<p class="text-xs text-warning" role="note">
+					Der Mailserver konnte nicht bestätigen, dass die Nachricht wirklich von dieser Adresse
+					stammt. Vorsicht bei Bitten um Geld, Passwörter oder Bankdaten.
+				</p>
+			{/if}
+			{#if mail.truncated}
+				<Alert variant="warning">
+					<AlertDescription>
+						Die Nachricht war zu groß und wurde nur teilweise übernommen. Die vollständige Mail
+						liegt auf dem Mailserver.
+					</AlertDescription>
+				</Alert>
+			{/if}
+			{#if mail.blockedImages}
+				<p class="text-xs text-muted-foreground">
+					{mail.blockedImages === 1
+						? 'Ein externes Bild wurde'
+						: `${mail.blockedImages} externe Bilder wurden`}
+					aus Datenschutzgründen nicht geladen.
+				</p>
+			{/if}
 
-		<Card.Root>
-			<Card.Content class="space-y-4 pt-6 text-sm">
-				<dl class="grid gap-x-6 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)]">
-					<dt class="text-muted-foreground">Von</dt>
-					<dd class="break-words">
-						{label(mail.from)}
-						{#if mail.authResult === 'fail'}
-							<Badge variant="warning" class="ml-1 gap-1">
-								<ShieldAlert class="size-3" /> Absender nicht bestätigt
-							</Badge>
-						{/if}
-					</dd>
-					<dt class="text-muted-foreground">An</dt>
-					<dd class="break-words">{mail.to.map(label).join(', ') || '–'}</dd>
-					{#if mail.cc.length}
-						<dt class="text-muted-foreground">Cc</dt>
-						<dd class="break-words">{mail.cc.map(label).join(', ')}</dd>
-					{/if}
-					{#if mail.replyTo && mail.replyTo !== mail.from.address}
-						<dt class="text-muted-foreground">Antwort an</dt>
-						<dd class="break-words">{mail.replyTo}</dd>
-					{/if}
-					<dt class="text-muted-foreground">Eingang</dt>
-					<dd class="tabular-nums">{formatDateTime(mail.receivedAt)}</dd>
-					<dt class="text-muted-foreground">Postfach</dt>
-					<dd class="break-words">
-						{mail.mailboxName}{mail.mailboxAddress ? ` (${mail.mailboxAddress})` : ''}
-					</dd>
-					{#if mail.folderPath.length}
-						<dt class="text-muted-foreground">Ordner</dt>
-						<dd class="break-words">{mail.folderPath.map((f) => f.name).join(' › ')}</dd>
-					{/if}
-				</dl>
-
-				{#if mail.authResult === 'fail'}
-					<p class="text-xs text-warning" role="note">
-						Der Mailserver konnte nicht bestätigen, dass die Nachricht wirklich von dieser Adresse
-						stammt. Vorsicht bei Bitten um Geld, Passwörter oder Bankdaten.
-					</p>
-				{/if}
-				{#if mail.truncated}
-					<Alert variant="warning">
-						<AlertDescription>
-							Die Nachricht war zu groß und wurde nur teilweise übernommen. Die vollständige Mail
-							liegt im Ablageordner des Mailservers.
-						</AlertDescription>
-					</Alert>
-				{/if}
-				{#if mail.blockedImages}
-					<p class="text-xs text-muted-foreground">
-						{mail.blockedImages === 1
-							? 'Ein externes Bild wurde'
-							: `${mail.blockedImages} externe Bilder wurden`}
-						aus Datenschutzgründen nicht geladen.
-					</p>
-				{/if}
-
-				<!-- Mail-HTML (serverseitig bereinigt) ohne Skripte und ohne Nachladen; Links öffnen in einem neuen Tab -->
+			<!-- Mail-HTML (serverseitig bereinigt) ohne Skripte und ohne Nachladen; Links öffnen in einem neuen Tab -->
+			{#if mail.plainText !== null}
+				<div class="text-sm leading-relaxed break-words whitespace-pre-wrap">{mail.plainText}</div>
+			{:else}
 				<iframe
 					title="Inhalt der Nachricht"
 					srcdoc={mail.document}
 					sandbox="allow-popups allow-popups-to-escape-sandbox"
-					class={cn(
-						'w-full resize-y rounded-md border bg-white',
-						embedded ? 'h-[55dvh] min-h-64' : 'h-[60dvh] min-h-80'
-					)}
+					class="h-[55dvh] min-h-64 w-full resize-y rounded-lg bg-white"
 				></iframe>
+			{/if}
 
-				{#if mail.attachments.length || mail.skippedAttachments.length}
-					<div class="space-y-2">
-						<h3 class="flex items-center gap-1.5 font-medium">
-							<Paperclip class="size-4" /> Anhänge
-						</h3>
-						<ul class="divide-y rounded-md border">
-							{#each mail.attachments as a (a.id)}
-								<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
-									<span class="min-w-0 truncate">{a.filename}</span>
-									<span class="flex shrink-0 items-center gap-2">
-										<span class="text-xs text-muted-foreground tabular-nums">
-											{formatSize(a.size)}
-										</span>
-										{#if viewable(a.contentType)}
-											<Button
-												variant="ghost"
-												size="sm"
-												href={fileUrl(a.id, true)}
-												target="_blank"
-												rel="noopener"
-												aria-label={`${a.filename} ansehen`}
-											>
-												<Eye class="size-4" />
-											</Button>
-										{/if}
-										<Button
-											variant="ghost"
-											size="sm"
-											href={fileUrl(a.id)}
-											download
-											aria-label={`${a.filename} herunterladen`}
-										>
-											<Download class="size-4" />
-										</Button>
+			{#if mail.attachments.length || mail.skippedAttachments.length}
+				<section class="space-y-2" aria-label="Anhänge">
+					<h3 class="flex items-center gap-1.5 text-sm font-medium text-muted-foreground">
+						<Paperclip class="size-4" />
+						{mail.attachments.length === 1 ? '1 Anhang' : `${mail.attachments.length} Anhänge`}
+					</h3>
+					<ul class="grid grid-cols-[repeat(auto-fill,minmax(13rem,1fr))] gap-2">
+						{#each mail.attachments as a (a.id)}
+							<li class="group flex items-center gap-3 rounded-lg border p-2.5 hover:bg-muted/50">
+								<span
+									class="flex size-9 shrink-0 items-center justify-center rounded-md bg-muted text-[0.625rem] font-semibold text-muted-foreground uppercase"
+									aria-hidden="true"
+								>
+									{a.filename.split('.').pop()?.slice(0, 4) || 'Datei'}
+								</span>
+								<span class="min-w-0 flex-1">
+									<span class="block truncate text-sm font-medium" title={a.filename}>
+										{a.filename}
 									</span>
-								</li>
-							{/each}
-							{#each mail.skippedAttachments as s, i (s.filename + i)}
-								<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
-									<span class="min-w-0 truncate text-muted-foreground">{s.filename}</span>
-									<span class="text-xs text-muted-foreground">
-										nicht übernommen (Dateityp nicht erlaubt)
-									</span>
-								</li>
-							{/each}
-						</ul>
-					</div>
-				{/if}
-			</Card.Content>
-		</Card.Root>
+									<span class="text-xs text-muted-foreground tabular-nums"
+										>{formatSize(a.size)}</span
+									>
+								</span>
+								{#if viewable(a.contentType)}
+									<Button
+										variant="ghost"
+										size="icon-sm"
+										href={fileUrl(a.id, true)}
+										target="_blank"
+										rel="noopener"
+										aria-label={`${a.filename} ansehen`}
+									>
+										<Eye class="size-4" />
+									</Button>
+								{/if}
+								<Button
+									variant="ghost"
+									size="icon-sm"
+									href={fileUrl(a.id)}
+									download
+									aria-label={`${a.filename} herunterladen`}
+								>
+									<Download class="size-4" />
+								</Button>
+							</li>
+						{/each}
+						{#each mail.skippedAttachments as s, i (s.filename + i)}
+							<li class="flex items-center gap-3 rounded-lg border border-dashed p-2.5">
+								<span class="min-w-0 flex-1">
+									<span class="block truncate text-sm text-muted-foreground">{s.filename}</span>
+									<span class="text-xs text-muted-foreground">nicht übernommen (Dateityp)</span>
+								</span>
+							</li>
+						{/each}
+					</ul>
+				</section>
+			{/if}
 
-		{#if mail.thread.length}
-			<Card.Root>
-				<Card.Header><Card.Title level={2}>Verlauf</Card.Title></Card.Header>
-				<Card.Content>
-					<ol class="space-y-2">
+			<!-- Schnellantwort -->
+			{#if canAnswer}
+				<div class="flex flex-wrap gap-2">
+					{#if oncompose}
+						<button
+							type="button"
+							class="focus-ring flex h-10 min-w-48 flex-1 items-center rounded-lg border px-3 text-left text-sm text-muted-foreground hover:bg-muted/50"
+							onclick={() => oncompose(`reply=${mailId}`)}
+						>
+							Antworten an {first} …
+						</button>
+					{:else}
+						<a
+							href={`${BASE}/new?reply=${mail.id}`}
+							class="focus-ring flex h-10 min-w-48 flex-1 items-center rounded-lg border px-3 text-sm text-muted-foreground hover:bg-muted/50"
+						>
+							Antworten an {first} …
+						</a>
+					{/if}
+					{#if recipientCount > 1}
+						{#if oncompose}
+							<Button
+								variant="outline"
+								class="h-10"
+								onclick={() => oncompose(`reply=${mailId}&mode=reply-all`)}
+							>
+								<ReplyAll class="size-4" /> Allen antworten
+							</Button>
+						{:else}
+							<Button
+								variant="outline"
+								class="h-10"
+								href={`${BASE}/new?reply=${mail.id}&mode=reply-all`}
+							>
+								<ReplyAll class="size-4" /> Allen antworten
+							</Button>
+						{/if}
+					{/if}
+					{#if oncompose}
+						<Button variant="outline" class="h-10" onclick={() => oncompose(`forward=${mailId}`)}>
+							<Forward class="size-4" /> Weiterleiten
+						</Button>
+					{:else}
+						<Button variant="outline" class="h-10" href={`${BASE}/new?forward=${mail.id}`}>
+							<Forward class="size-4" /> Weiterleiten
+						</Button>
+					{/if}
+				</div>
+			{/if}
+
+			{#if mail.thread.length}
+				<section class="space-y-2 border-t pt-4" aria-label="Verlauf">
+					<h3 class="text-sm font-medium text-muted-foreground">Verlauf</h3>
+					<ol class="space-y-1">
 						{#each mail.thread as t (t.direction + t.id)}
 							<li>
 								<a
@@ -575,8 +654,8 @@
 										}
 									}}
 									class={cn(
-										'block rounded-md border px-3 py-2 text-sm hover:bg-muted',
-										t.current && 'border-primary bg-muted',
+										'block rounded-lg px-3 py-2 text-sm hover:bg-muted/60',
+										t.current && 'bg-muted',
 										t.direction === 'out' && 'sm:ml-8'
 									)}
 									aria-current={t.current ? 'true' : undefined}
@@ -597,9 +676,9 @@
 							</li>
 						{/each}
 					</ol>
-				</Card.Content>
-			</Card.Root>
-		{/if}
+				</section>
+			{/if}
+		</article>
 	{/if}
 </div>
 

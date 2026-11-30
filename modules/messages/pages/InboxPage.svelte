@@ -1,5 +1,4 @@
 <script lang="ts">
-	import ChevronDown from '@lucide/svelte/icons/chevron-down';
 	import Ellipsis from '@lucide/svelte/icons/ellipsis';
 	import Folder from '@lucide/svelte/icons/folder';
 	import FolderInput from '@lucide/svelte/icons/folder-input';
@@ -11,12 +10,14 @@
 	import MailOpen from '@lucide/svelte/icons/mail-open';
 	import Paperclip from '@lucide/svelte/icons/paperclip';
 	import Pencil from '@lucide/svelte/icons/pencil';
-	import Plus from '@lucide/svelte/icons/plus';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 	import Reply from '@lucide/svelte/icons/reply';
 	import Search from '@lucide/svelte/icons/search';
+	import Send from '@lucide/svelte/icons/send';
+	import Settings from '@lucide/svelte/icons/settings';
 	import ShieldAlert from '@lucide/svelte/icons/shield-alert';
 	import ShieldCheck from '@lucide/svelte/icons/shield-check';
+	import SquarePen from '@lucide/svelte/icons/square-pen';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import Undo2 from '@lucide/svelte/icons/undo-2';
 	import X from '@lucide/svelte/icons/x';
@@ -29,14 +30,11 @@
 		DataTable,
 		ErrorState,
 		LoadingState,
-		PageHeader,
 		PageTitle,
 		toastWithUndo
 	} from '$lib/components/layout';
-	import { Alert, AlertDescription } from '$lib/components/ui/alert';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
-	import * as Card from '$lib/components/ui/card';
 	import { Checkbox } from '$lib/components/ui/checkbox';
 	import * as ContextMenu from '$lib/components/ui/context-menu';
 	import * as Dialog from '$lib/components/ui/dialog';
@@ -80,7 +78,6 @@
 	import { inboxDrag, MAIL_DRAG_MIME, setDragGhost } from './inbox-drag.svelte';
 	import { INBOX_KEY_HELP, inboxKeyAction } from './inbox-keys';
 	import MailboxTree from './MailboxTree.svelte';
-	import MessagesTabs from './MessagesTabs.svelte';
 	import MoveToFolderDialog from './MoveToFolderDialog.svelte';
 	import SpamRulesDialog from './SpamRulesDialog.svelte';
 
@@ -103,6 +100,7 @@
 
 	const permissions = $derived((page.data.permissions ?? []) as string[]);
 	const canSettings = $derived(can(permissions, 'messages.settings.manage'));
+	const canMailboxes = $derived(can(permissions, 'messages.mailbox.manage'));
 
 	let boxes = $state<MailboxesResponse | null>(null);
 	let boxesError = $state('');
@@ -156,6 +154,12 @@
 	let keysOpen = $state(false);
 	let searchInput = $state<HTMLInputElement | null>(null);
 	const paneOpen = $derived(wide && (reading !== null || composeQuery !== null));
+	/** „Neue Nachricht“: breit im Lesebereich statt eigener Seite */
+	function newMail(e: MouseEvent) {
+		if (!wide) return;
+		e.preventDefault();
+		compose('');
+	}
 
 	function setMailParam(id: string | null) {
 		const url = new URL(location.href);
@@ -192,6 +196,10 @@
 
 	const current = $derived(boxes?.mailboxes.find((b) => b.key === mailbox) ?? null);
 	const currentFolder = $derived(current?.folders.find((f) => f.id === view) ?? null);
+	/** Ungelesene im gezeigten Ordner (Kopf der Liste) */
+	const unreadHere = $derived(
+		currentFolder ? currentFolder.unread : view === 'inbox' ? (current?.inboxUnread ?? 0) : 0
+	);
 	const path = $derived(current && currentFolder ? folderPath(current.folders, view) : []);
 	const viewLabel = $derived(currentFolder?.name ?? SYSTEM_LABELS[view] ?? 'Posteingang');
 	const showSent = $derived(view === 'sent');
@@ -871,250 +879,248 @@
 	{/if}
 {/snippet}
 
-<div class="space-y-6">
-	<PageHeader
-		title="Nachrichten"
-		description="Antworten auf deine Mails und Post an deine Adressen."
+{#snippet sideButton(Icon: typeof Mail, text: string, run: () => void, spinning = false)}
+	<button
+		type="button"
+		class="focus-ring flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground disabled:opacity-60"
+		onclick={run}
+		disabled={spinning}
 	>
-		{#snippet actions()}
-			{#if boxes?.canManage}
-				<Button variant="outline" onclick={() => (spamRulesOpen = true)}>
-					<ShieldAlert class="size-4" /> Spam-Schutz
-				</Button>
-			{/if}
-			{#if boxes?.canManage && boxes.enabled}
-				<Button variant="outline" onclick={pollNow} disabled={polling}>
-					<RefreshCw class={cn('size-4', polling && 'animate-spin')} />
-					{polling ? 'Ruft ab …' : 'Jetzt abrufen'}
-				</Button>
-			{/if}
-			<Button
-				href={`${BASE}/new`}
-				onclick={(e: MouseEvent) => {
-					if (wide) {
-						e.preventDefault();
-						compose('');
-					}
-				}}
-				><Plus class="size-4" /> Neue Nachricht</Button
-			>
-		{/snippet}
-	</PageHeader>
-	<MessagesTabs />
+		<Icon class={cn('size-4 shrink-0', spinning && 'animate-spin')} aria-hidden="true" />
+		<span class="truncate">{text}</span>
+	</button>
+{/snippet}
 
-	{#if !boxes && !boxesError}
-		<LoadingState label="Lädt …" rows={4} />
-	{:else if boxesError || !boxes}
-		<ErrorState message={boxesError} onretry={loadBoxes} />
-	{:else}
-		{#if !boxes.enabled}
-			<Alert variant="info">
-				<AlertDescription>
-					Der Posteingang ist noch nicht eingerichtet: Antworten auf gesendete Nachrichten
-					erscheinen erst hier, wenn das Catch-all-Postfach unter Administration → Einstellungen →
-					Module hinterlegt ist.
+<div class="flex h-full min-h-0">
+	<!-- Linke Spalte: neue Nachricht, Postfächer und Ordner, Werkzeuge -->
+	<aside class="hidden w-64 shrink-0 flex-col border-r lg:flex" aria-label="Postfächer und Ordner">
+		<div class="p-3">
+			<Button class="w-full" href={`${BASE}/new`} onclick={newMail}>
+				<SquarePen class="size-4" /> Neue Nachricht
+			</Button>
+		</div>
+		<div class="min-h-0 flex-1 overflow-y-auto px-2 pb-3">{@render tree(!isCoarse)}</div>
+		<div class="space-y-0.5 border-t p-2">
+			<a
+				href={`${BASE}/sent`}
+				class="focus-ring flex h-8 items-center gap-2 rounded-md px-2 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+			>
+				<Send class="size-4 shrink-0" aria-hidden="true" /> Alle gesendeten Nachrichten
+			</a>
+			{#if boxes?.canManage && boxes.enabled}
+				{@render sideButton(RefreshCw, polling ? 'Ruft ab …' : 'Jetzt abrufen', pollNow, polling)}
+			{/if}
+			{#if boxes?.canManage}
+				{@render sideButton(ShieldAlert, 'Spam-Schutz', () => (spamRulesOpen = true))}
+			{/if}
+			{#if canMailboxes}
+				<a
+					href={`${BASE}/admin`}
+					class="focus-ring flex h-8 items-center gap-2 rounded-md px-2 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+				>
+					<Settings class="size-4 shrink-0" aria-hidden="true" /> Postfächer verwalten
+				</a>
+			{/if}
+			{#if !isCoarse}
+				{@render sideButton(Keyboard, 'Tastenkürzel', () => (keysOpen = true))}
+			{/if}
+		</div>
+	</aside>
+
+	<!-- Mailliste -->
+	<section
+		class={cn(
+			'flex min-w-0 flex-col',
+			wide ? 'w-[24rem] shrink-0 border-r 2xl:w-[28rem]' : 'flex-1'
+		)}
+		aria-label="Nachrichten"
+	>
+		<div class="shrink-0 space-y-3 px-4 pt-4 pb-3">
+			<div class="flex items-start gap-2">
+				<div class="min-w-0 flex-1">
+					{#if current}
+						<p class="truncate text-xs text-muted-foreground">
+							{#each [current.name, ...path.slice(0, -1).map((p) => p.name)] as crumb, i (i)}
+								{i ? ' › ' : ''}{crumb}
+							{/each}
+						</p>
+					{/if}
+					<div class="flex min-w-0 items-center gap-1">
+						<h1 class="truncate text-xl font-semibold tracking-tight">{viewLabel}</h1>
+						{#if folderHeaderEntries.length}
+							<DropdownMenu.Root>
+								<DropdownMenu.Trigger>
+									{#snippet child({ props })}
+										<Button
+											{...props}
+											variant="ghost"
+											size="icon-sm"
+											aria-label={`Aktionen für Ordner ${viewLabel}`}
+										>
+											<Ellipsis class="size-4" />
+										</Button>
+									{/snippet}
+								</DropdownMenu.Trigger>
+								<DropdownMenu.Content align="start" class="w-52">
+									{#each folderHeaderEntries as entry (entry.key)}
+										{@const Icon = entry.icon}
+										{#if entry.separator}
+											<DropdownMenu.Separator />
+										{/if}
+										<DropdownMenu.Item
+											variant={entry.destructive ? 'destructive' : 'default'}
+											onclick={entry.run}
+										>
+											<Icon />
+											{entry.label}
+										</DropdownMenu.Item>
+									{/each}
+								</DropdownMenu.Content>
+							</DropdownMenu.Root>
+						{/if}
+					</div>
+				</div>
+				{#if unreadHere}
+					<span class="mt-6 shrink-0 text-xs text-muted-foreground tabular-nums">
+						{unreadHere} ungelesen
+					</span>
+				{/if}
+				<!-- schmal: Ordner wählen und neue Nachricht -->
+				<Button
+					class="mt-3 lg:hidden"
+					variant="outline"
+					size="icon"
+					aria-label="Postfach und Ordner wählen"
+					onclick={() => (treeOpen = true)}
+				>
+					<FolderOpen class="size-4" />
+				</Button>
+				<Button class="mt-3 lg:hidden" size="icon" href={`${BASE}/new`} aria-label="Neue Nachricht">
+					<SquarePen class="size-4" />
+				</Button>
+			</div>
+			<div class="relative">
+				<Search
+					class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+					aria-hidden="true"
+				/>
+				<Input
+					type="search"
+					class="pr-9 pl-8"
+					placeholder={showSent ? 'Betreff oder Empfänger …' : `In „${viewLabel}“ suchen …`}
+					bind:ref={searchInput}
+					aria-label="Nachrichten durchsuchen"
+					bind:value={searchText}
+				/>
+				{#if !isCoarse}
+					<kbd
+						class="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded border px-1.5 font-mono text-[0.625rem] text-muted-foreground"
+						aria-hidden="true"
+						>/</kbd
+					>
+				{/if}
+			</div>
+			{#if boxes && !boxes.enabled}
+				<p class="rounded-lg bg-info-muted px-3 py-2 text-xs">
+					Der Posteingang ist noch nicht eingerichtet: Antworten erscheinen erst hier, wenn ein
+					Catch-all-Postfach (Administration → Einstellungen → Module) oder ein Postfach mit eigenem
+					IMAP-Server hinterlegt ist.
 					{#if canSettings}
 						<a class="text-link underline" href="/admin/settings/modules">Zu den Einstellungen</a>
 					{/if}
-				</AlertDescription>
-			</Alert>
-		{:else if boxes.lastPoll?.status === 'error'}
-			<Alert variant="warning">
-				<AlertDescription>
+				</p>
+			{:else if boxes?.lastPoll?.status === 'error'}
+				<p class="rounded-lg bg-warning-muted px-3 py-2 text-xs">
 					Letzter Abruf fehlgeschlagen{boxes.lastPoll.at
 						? ` (${formatDateTime(boxes.lastPoll.at)})`
 						: ''}: {boxes.lastPoll.message}
-				</AlertDescription>
-			</Alert>
-		{/if}
-
-		{#if boxes.mailboxes.length === 0}
-			<Card.Root>
-				<Card.Content class="py-10 text-center text-sm text-muted-foreground">
-					Du hast noch kein Postfach. Postfächer entstehen aus deinen Absenderadressen: der
-					persönlichen Adresse, deinen Ämtern und den Gruppen, die du leitest.
-				</Card.Content>
-			</Card.Root>
-		{:else}
-			<div
-				class={cn(
-					'grid gap-4 lg:grid-cols-[17rem_minmax(0,1fr)]',
-					paneOpen && 'xl:grid-cols-[15rem_minmax(20rem,28rem)_minmax(0,1fr)]'
-				)}
-			>
-				<!-- Postfächer und Ordner: links als Baum, mobil als Auswahl von unten -->
-				<div class="lg:hidden">
-					<Button
-						variant="outline"
-						class="h-auto w-full justify-start py-2 text-left"
-						onclick={() => (treeOpen = true)}
+				</p>
+			{/if}
+			{#if selected.length}
+				<div
+					class="flex flex-wrap items-center gap-0.5 rounded-lg bg-muted px-2 py-1"
+					role="toolbar"
+					aria-label="Sammelaktionen"
+				>
+					<span class="mr-1 px-1 text-sm font-medium tabular-nums"
+						>{selected.length} ausgewählt</span
 					>
-						<FolderOpen class="size-4 shrink-0" aria-hidden="true" />
-						<span class="min-w-0 flex-1">
-							<span class="block truncate text-xs text-muted-foreground">
-								{[current?.name, ...path.slice(0, -1).map((f) => f.name)]
-									.filter(Boolean)
-									.join(' › ')}
-							</span>
-							<span class="block truncate font-medium">{viewLabel}</span>
-						</span>
-						<ChevronDown class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-					</Button>
-					<Sheet.Root bind:open={treeOpen}>
-						<Sheet.Content side="bottom" class="max-h-[85dvh]">
-							<Sheet.Header>
-								<Sheet.Title>Postfach und Ordner</Sheet.Title>
-							</Sheet.Header>
-							<div class="overflow-y-auto px-3 pb-6">{@render tree(false)}</div>
-						</Sheet.Content>
-					</Sheet.Root>
-				</div>
-				<div class="hidden lg:block">{@render tree(!isCoarse)}</div>
-
-				<div class="min-w-0 space-y-3">
-					<div class="flex flex-wrap items-center justify-between gap-3">
-						<div class="flex min-w-0 items-center gap-1">
-							<h2 class="flex min-w-0 flex-wrap items-center gap-x-1.5 text-section">
-								<span class="sr-only">Ordner:</span>
-								{#if current}
-									<span class="truncate text-sm font-normal text-muted-foreground"
-										>{current.name}</span
-									>
-									<span class="text-sm font-normal text-muted-foreground" aria-hidden="true"
-										>›</span
-									>
-								{/if}
-								{#each path.slice(0, -1) as p (p.id)}
-									<button
-										type="button"
-										class="focus-ring truncate rounded text-sm font-normal text-muted-foreground hover:text-foreground"
-										onclick={() => mailbox && select(mailbox, p.id)}
-									>
-										{p.name}
-									</button>
-									<span class="text-sm font-normal text-muted-foreground" aria-hidden="true"
-										>›</span
-									>
-								{/each}
-								<span class="truncate">{viewLabel}</span>
-							</h2>
-							{#if folderHeaderEntries.length}
-								<DropdownMenu.Root>
-									<DropdownMenu.Trigger>
-										{#snippet child({ props })}
-											<Button
-												{...props}
-												variant="ghost"
-												size="icon-sm"
-												aria-label={`Aktionen für Ordner ${viewLabel}`}
-											>
-												<Ellipsis class="size-4" />
-											</Button>
-										{/snippet}
-									</DropdownMenu.Trigger>
-									<DropdownMenu.Content align="start" class="w-52">
-										{#each folderHeaderEntries as entry (entry.key)}
-											{@const Icon = entry.icon}
-											{#if entry.separator}
-												<DropdownMenu.Separator />
-											{/if}
-											<DropdownMenu.Item
-												variant={entry.destructive ? 'destructive' : 'default'}
-												onclick={entry.run}
-											>
-												<Icon />
-												{entry.label}
-											</DropdownMenu.Item>
-										{/each}
-									</DropdownMenu.Content>
-								</DropdownMenu.Root>
-							{/if}
-						</div>
-						<div class="relative w-full sm:w-64">
-							<Search
-								class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
-								aria-hidden="true"
-							/>
-							<Input
-								type="search"
-								class="pl-8"
-								placeholder={showSent
-									? 'Betreff oder Empfänger …'
-									: `In „${viewLabel}“ suchen … (/)`}
-								bind:ref={searchInput}
-								aria-label="Nachrichten durchsuchen"
-								bind:value={searchText}
-							/>
-						</div>
-					</div>
-
-					{#if selected.length}
-						<div
-							class="flex flex-wrap items-center gap-2 rounded-lg border border-info-border bg-info-muted px-3 py-2"
-							role="toolbar"
-							aria-label="Sammelaktionen"
+					{#if canSort}
+						<Button
+							size="icon-sm"
+							variant="ghost"
+							title="Verschieben nach …"
+							aria-label="Verschieben nach …"
+							onclick={() => openMoveMails(selected.slice())}
 						>
-							<span class="mr-1 text-sm font-medium">{selected.length} ausgewählt</span>
-							{#if canSort}
-								<Button size="sm" variant="outline" onclick={() => openMoveMails(selected.slice())}>
-									<FolderInput class="size-4" /> Verschieben nach
-								</Button>
-							{/if}
-							{#if view === 'trash'}
-								<Button
-									size="sm"
-									variant="outline"
-									onclick={() => bulk('restore', selected.slice())}
-								>
-									<Undo2 class="size-4" /> Wiederherstellen
-								</Button>
+							<FolderInput class="size-4" />
+						</Button>
+					{/if}
+					{#if view === 'trash'}
+						<Button
+							size="icon-sm"
+							variant="ghost"
+							title="Wiederherstellen"
+							aria-label="Wiederherstellen"
+							onclick={() => bulk('restore', selected.slice())}
+						>
+							<Undo2 class="size-4" />
+						</Button>
+					{:else}
+						<Button
+							size="icon-sm"
+							variant="ghost"
+							title="Als gelesen markieren"
+							aria-label="Als gelesen markieren"
+							onclick={() => bulk('read', selected.slice())}
+						>
+							<MailOpen class="size-4" />
+						</Button>
+						<Button
+							size="icon-sm"
+							variant="ghost"
+							title="Als ungelesen markieren"
+							aria-label="Als ungelesen markieren"
+							onclick={() => bulk('unread', selected.slice())}
+						>
+							<Mail class="size-4" />
+						</Button>
+						<Button
+							size="icon-sm"
+							variant="ghost"
+							title={view === 'spam' ? 'Kein Spam' : 'Spam'}
+							aria-label={view === 'spam' ? 'Kein Spam' : 'Spam'}
+							onclick={() => markSpam(selected.slice(), view !== 'spam')}
+						>
+							{#if view === 'spam'}
+								<ShieldCheck class="size-4" />
 							{:else}
-								<Button size="sm" variant="outline" onclick={() => bulk('read', selected.slice())}>
-									<MailOpen class="size-4" /> Gelesen
-								</Button>
-								<Button
-									size="sm"
-									variant="outline"
-									onclick={() => bulk('unread', selected.slice())}
-								>
-									<Mail class="size-4" /> Ungelesen
-								</Button>
-								{#if view === 'spam'}
-									<Button
-										size="sm"
-										variant="outline"
-										onclick={() => markSpam(selected.slice(), false)}
-									>
-										<ShieldCheck class="size-4" /> Kein Spam
-									</Button>
-								{:else}
-									<Button
-										size="sm"
-										variant="outline"
-										onclick={() => markSpam(selected.slice(), true)}
-									>
-										<ShieldAlert class="size-4" /> Spam
-									</Button>
-								{/if}
-								<Button
-									size="sm"
-									variant="outline"
-									onclick={() => bulk('delete', selected.slice())}
-								>
-									<Trash2 class="size-4" /> Löschen
-								</Button>
+								<ShieldAlert class="size-4" />
 							{/if}
-							<Button
-								size="icon-sm"
-								variant="ghost"
-								class="ml-auto"
-								aria-label="Auswahl aufheben"
-								onclick={() => (selected = [])}
-							>
-								<X class="size-4" />
-							</Button>
-						</div>
-					{:else if isFolderView}
+						</Button>
+						<Button
+							size="icon-sm"
+							variant="ghost"
+							title="In den Papierkorb"
+							aria-label="In den Papierkorb"
+							onclick={() => bulk('delete', selected.slice())}
+						>
+							<Trash2 class="size-4" />
+						</Button>
+					{/if}
+					<Button
+						size="icon-sm"
+						variant="ghost"
+						class="ml-auto"
+						aria-label="Auswahl aufheben"
+						onclick={() => (selected = [])}
+					>
+						<X class="size-4" />
+					</Button>
+				</div>
+			{:else if !showSent}
+				<div class="flex items-center gap-2">
+					{#if isFolderView}
 						<Tabs.Root
 							value={filter}
 							onValueChange={(v) => {
@@ -1128,399 +1134,432 @@
 							</Tabs.List>
 						</Tabs.Root>
 					{/if}
+					{#if items.length}
+						<span class="ml-auto flex items-center gap-2 pr-1 text-xs text-muted-foreground">
+							<span class="tabular-nums">{nachrichten(total)}</span>
+							<Checkbox
+								checked={allSelected}
+								indeterminate={selected.length > 0 && !allSelected}
+								onCheckedChange={(v) => setAll(v === true)}
+								aria-label="Alle auf dieser Seite auswählen"
+							/>
+						</span>
+					{/if}
+				</div>
+			{/if}
+		</div>
+		<Sheet.Root bind:open={treeOpen}>
+			<Sheet.Content side="bottom" class="max-h-[85dvh]">
+				<Sheet.Header>
+					<Sheet.Title>Postfach und Ordner</Sheet.Title>
+				</Sheet.Header>
+				<div class="overflow-y-auto px-3 pb-6">{@render tree(false)}</div>
+			</Sheet.Content>
+		</Sheet.Root>
 
-					{#snippet pager()}
-						{#if total > PAGE_SIZE}
-							<div class="flex items-center justify-between gap-2 text-sm">
-								<span class="text-muted-foreground tabular-nums">
-									{offset + 1}–{Math.min(offset + PAGE_SIZE, total)} von {total}
-								</span>
-								<span class="flex gap-2">
-									<Button
-										size="sm"
-										variant="outline"
-										disabled={offset === 0}
-										onclick={() => (offset = Math.max(0, offset - PAGE_SIZE))}
-										>Zurück</Button
-									>
-									<Button
-										size="sm"
-										variant="outline"
-										disabled={offset + PAGE_SIZE >= total}
-										onclick={() => (offset += PAGE_SIZE)}
-										>Weiter</Button
-									>
-								</span>
-							</div>
-						{/if}
-					{/snippet}
-					{#if showSent}
-						<DataTable
-							mobile="cards"
-							caption={current ? `Gesendet von ${current.name}` : 'Gesendet'}
-							{loading}
-							error={listError}
-							onretry={() => void refresh()}
-							empty={sentItems.length === 0}
-							{emptyTitle}
-						>
-							{#snippet head()}
-								<Table.Row>
-									<Table.Head>An</Table.Head>
-									<Table.Head>Betreff</Table.Head>
-									<Table.Head>Von</Table.Head>
-									<Table.Head class="text-right">Gesendet</Table.Head>
-									<Table.Head>Status</Table.Head>
-								</Table.Row>
-							{/snippet}
-							{#each sentItems as s (s.id)}
-								{@const href = `${BASE}/${s.id}?mailbox=${encodeURIComponent(mailbox ?? '')}`}
-								<Table.Row class="cursor-pointer" onclick={() => goto(href)}>
-									<Table.Cell class="max-w-56">
-										<span class="block truncate" title={s.to}>{s.to || '–'}</span>
-										{#if s.recipients > 1}
-											<span class="text-xs text-muted-foreground">
-												und {s.recipients - 1} weitere
-											</span>
-										{/if}
-									</Table.Cell>
-									<Table.Cell class="max-w-[28rem]">
-										<div class="min-w-0 text-left">
-											<a
-												class="block truncate hover:underline"
-												{href}
-												onclick={(e) => e.stopPropagation()}
-											>
-												{s.subject}
-											</a>
-											{#if s.attachmentCount}
-												<Paperclip
-													class="inline size-3 text-muted-foreground"
-													aria-label={`${s.attachmentCount} Anhänge`}
-												/>
-											{/if}
-										</div>
-									</Table.Cell>
-									<Table.Cell class="max-w-40"
-										><span class="block truncate">{s.createdByName}</span></Table.Cell
-									>
-									<Table.Cell class="text-right whitespace-nowrap tabular-nums">
-										{formatDateTime(s.createdAt)}
-									</Table.Cell>
-									<Table.Cell>
-										<Badge variant={statusVariant(s.status)}
-											>{MESSAGE_STATUS_LABELS[s.status]}</Badge
+		<div class="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+			{#if !boxes && !boxesError}
+				<div class="px-2"><LoadingState label="Lädt …" rows={6} /></div>
+			{:else if boxesError || !boxes}
+				<div class="px-2"><ErrorState message={boxesError} onretry={loadBoxes} /></div>
+			{:else if boxes.mailboxes.length === 0}
+				<p class="px-4 py-10 text-center text-sm text-muted-foreground">
+					Du hast noch kein Postfach. Postfächer entstehen aus deinen Absenderadressen: der
+					persönlichen Adresse, deinen Ämtern und den Gruppen, die du leitest.
+				</p>
+			{:else}
+				{#snippet pager()}
+					{#if total > PAGE_SIZE}
+						<div class="flex items-center justify-between gap-2 text-sm">
+							<span class="text-muted-foreground tabular-nums">
+								{offset + 1}–{Math.min(offset + PAGE_SIZE, total)} von {total}
+							</span>
+							<span class="flex gap-2">
+								<Button
+									size="sm"
+									variant="outline"
+									disabled={offset === 0}
+									onclick={() => (offset = Math.max(0, offset - PAGE_SIZE))}
+									>Zurück</Button
+								>
+								<Button
+									size="sm"
+									variant="outline"
+									disabled={offset + PAGE_SIZE >= total}
+									onclick={() => (offset += PAGE_SIZE)}
+									>Weiter</Button
+								>
+							</span>
+						</div>
+					{/if}
+				{/snippet}
+				{#if showSent}
+					<DataTable
+						mobile="cards"
+						caption={current ? `Gesendet von ${current.name}` : 'Gesendet'}
+						{loading}
+						error={listError}
+						onretry={() => void refresh()}
+						empty={sentItems.length === 0}
+						{emptyTitle}
+					>
+						{#snippet head()}
+							<Table.Row>
+								<Table.Head>An</Table.Head>
+								<Table.Head>Betreff</Table.Head>
+								<Table.Head>Von</Table.Head>
+								<Table.Head class="text-right">Gesendet</Table.Head>
+								<Table.Head>Status</Table.Head>
+							</Table.Row>
+						{/snippet}
+						{#each sentItems as s (s.id)}
+							{@const href = `${BASE}/${s.id}?mailbox=${encodeURIComponent(mailbox ?? '')}`}
+							<Table.Row class="cursor-pointer" onclick={() => goto(href)}>
+								<Table.Cell class="max-w-56">
+									<span class="block truncate" title={s.to}>{s.to || '–'}</span>
+									{#if s.recipients > 1}
+										<span class="text-xs text-muted-foreground">
+											und {s.recipients - 1} weitere
+										</span>
+									{/if}
+								</Table.Cell>
+								<Table.Cell class="max-w-[28rem]">
+									<div class="min-w-0 text-left">
+										<a
+											class="block truncate hover:underline"
+											{href}
+											onclick={(e) => e.stopPropagation()}
 										>
-									</Table.Cell>
-								</Table.Row>
-							{/each}
-							{#snippet footer()}
-								{@render pager()}
-							{/snippet}
-						</DataTable>
-					{:else}
-						<ContextMenu.Root bind:open={ctxOpen} onOpenChange={onCtxOpenChange}>
-							<ContextMenu.Trigger oncontextmenu={onCtxMenu} onpointerdown={onCtxPointerDown}>
-								{#snippet child({ props })}
-									<div {...props} class="[-webkit-touch-callout:none]">
-										{#if loading && !items.length}
-											<LoadingState label="Lädt …" rows={6} />
-										{:else if listError}
-											<ErrorState message={listError} onretry={() => void refresh()} />
-										{:else if !items.length}
-											<p
-												class="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground"
+											{s.subject}
+										</a>
+										{#if s.attachmentCount}
+											<Paperclip
+												class="inline size-3 text-muted-foreground"
+												aria-label={`${s.attachmentCount} Anhänge`}
+											/>
+										{/if}
+									</div>
+								</Table.Cell>
+								<Table.Cell class="max-w-40"
+									><span class="block truncate">{s.createdByName}</span></Table.Cell
+								>
+								<Table.Cell class="text-right whitespace-nowrap tabular-nums">
+									{formatDateTime(s.createdAt)}
+								</Table.Cell>
+								<Table.Cell>
+									<Badge variant={statusVariant(s.status)}>{MESSAGE_STATUS_LABELS[s.status]}</Badge>
+								</Table.Cell>
+							</Table.Row>
+						{/each}
+						{#snippet footer()}
+							{@render pager()}
+						{/snippet}
+					</DataTable>
+				{:else}
+					<ContextMenu.Root bind:open={ctxOpen} onOpenChange={onCtxOpenChange}>
+						<ContextMenu.Trigger oncontextmenu={onCtxMenu} onpointerdown={onCtxPointerDown}>
+							{#snippet child({ props })}
+								<div {...props} class="[-webkit-touch-callout:none]">
+									{#if loading && !items.length}
+										<LoadingState label="Lädt …" rows={6} />
+									{:else if listError}
+										<ErrorState message={listError} onretry={() => void refresh()} />
+									{:else if !items.length}
+										<p
+											class="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground"
+										>
+											{emptyTitle}
+										</p>
+									{:else}
+										<div>
+											<ul
+												class="space-y-0.5"
+												aria-label={current
+													? `Nachrichten in ${current.name}${currentFolder ? ` › ${currentFolder.name}` : ''}`
+													: 'Nachrichten'}
 											>
-												{emptyTitle}
-											</p>
-										{:else}
-											<div class="overflow-hidden rounded-lg border bg-card">
-												<div
-													class="flex items-center gap-3 border-b bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground"
-												>
-													<Checkbox
-														checked={allSelected}
-														indeterminate={selected.length > 0 && !allSelected}
-														onCheckedChange={(v) => setAll(v === true)}
-														aria-label="Alle auf dieser Seite auswählen"
-													/>
-													<span class="tabular-nums">{nachrichten(total)}</span>
-													<button
-														type="button"
-														class="focus-ring ml-auto hidden items-center gap-1 rounded hover:text-foreground sm:inline-flex"
-														onclick={() => (keysOpen = true)}
+												{#each items as m (m.id)}
+													{@const isSelected = selectedSet.has(m.id)}
+													{@const isOpen = paneOpen && reading === m.id}
+													{@const sender = m.from.name ?? m.from.address}
+													{@const showBox = isCoarse || selected.length > 0}
+													<!-- Zeile klickbar; per Tastatur über den Link im Betreff oder die Kürzel -->
+													<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+													<li
+														class={cn(
+															'group relative flex cursor-pointer gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-muted/60',
+															(isSelected || isOpen) && 'bg-muted hover:bg-muted',
+															cursor === m.id && !isOpen && 'ring-2 ring-ring ring-inset'
+														)}
+														data-mail-id={m.id}
+														aria-current={isOpen ? 'true' : undefined}
+														draggable={canSort && !isCoarse ? 'true' : undefined}
+														ondragstart={(e) => onRowDragStart(e, m)}
+														ondragend={onRowDragEnd}
+														onclick={() => open(m.id)}
 													>
-														<Keyboard class="size-3.5" aria-hidden="true" /> Tastenkürzel
-													</button>
-												</div>
-												<ul
-													class="divide-y"
-													aria-label={current
-														? `Nachrichten in ${current.name}${currentFolder ? ` › ${currentFolder.name}` : ''}`
-														: 'Nachrichten'}
-												>
-													{#each items as m (m.id)}
-														{@const isSelected = selectedSet.has(m.id)}
-														{@const isOpen = paneOpen && reading === m.id}
-														{@const sender = m.from.name ?? m.from.address}
-														<!-- Zeile klickbar; per Tastatur über den Link im Betreff oder die Kürzel -->
-														<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-														<li
-															class={cn(
-																'group relative flex cursor-pointer gap-3 px-3 py-2.5 transition-colors hover:bg-muted/60',
-																!m.read && 'bg-info-muted/30',
-																isSelected && 'bg-muted',
-																isOpen && 'bg-primary/10 hover:bg-primary/10',
-																cursor === m.id && 'ring-2 ring-ring ring-inset'
-															)}
-															data-mail-id={m.id}
-															aria-current={isOpen ? 'true' : undefined}
-															draggable={canSort && !isCoarse ? 'true' : undefined}
-															ondragstart={(e) => onRowDragStart(e, m)}
-															ondragend={onRowDragEnd}
-															onclick={() => open(m.id)}
+														<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+														<div
+															class="relative mt-0.5 size-8 shrink-0"
+															onclick={(e) => e.stopPropagation()}
 														>
-															<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-															<div class="flex pt-1" onclick={(e) => e.stopPropagation()}>
+															<span
+																class={cn(
+																	'flex size-8 items-center justify-center rounded-full bg-muted text-xs font-medium text-muted-foreground group-focus-within:hidden group-hover:hidden',
+																	(isSelected || isOpen) && 'bg-background',
+																	showBox && 'hidden'
+																)}
+																aria-hidden="true"
+															>
+																{initialsOf(sender)}
+															</span>
+															<span
+																class={cn(
+																	'absolute inset-0 hidden items-center justify-center group-focus-within:flex group-hover:flex',
+																	showBox && 'flex'
+																)}
+															>
 																<Checkbox
 																	checked={isSelected}
 																	onCheckedChange={(v) => setSelected(m.id, v === true)}
 																	aria-label={`${m.subject || 'Nachricht'} auswählen`}
 																/>
-															</div>
-															<span
-																class={cn(
-																	'relative mt-0.5 hidden size-8 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-medium text-muted-foreground sm:flex',
-																	isOpen && 'bg-background'
-																)}
-																aria-hidden="true"
-															>
-																{initialsOf(sender)}
+															</span>
+														</div>
+														<div class="min-w-0 flex-1">
+															<div class="flex items-center gap-2">
 																{#if !m.read}
 																	<span
-																		class="absolute -top-0.5 -right-0.5 size-2.5 rounded-full border-2 border-card bg-primary"
+																		class="size-1.5 shrink-0 rounded-full bg-primary"
+																		aria-hidden="true"
 																	></span>
 																{/if}
-															</span>
-															<div class="min-w-0 flex-1">
-																<div class="flex items-baseline justify-between gap-2">
-																	<span
-																		class={cn(
-																			'truncate text-sm',
-																			m.read ? 'text-foreground/80' : 'font-semibold'
-																		)}
-																		title={m.from.address}
-																	>
-																		{sender}
-																	</span>
-																	<time
-																		class={cn(
-																			'shrink-0 text-xs tabular-nums group-hover:invisible',
-																			m.read ? 'text-muted-foreground' : 'font-medium text-primary'
-																		)}
-																		datetime={m.receivedAt}
-																		title={formatDateTime(m.receivedAt)}
-																	>
-																		{formatShortDate(m.receivedAt)}
-																	</time>
-																</div>
-																<a
-																	class={cn(
-																		'block truncate text-sm hover:underline',
-																		!m.read && 'font-semibold'
-																	)}
-																	href={`${BASE}/inbox/${m.id}`}
-																	draggable="false"
-																	onclick={(e) => {
-																		e.stopPropagation();
-																		if (wide) {
-																			e.preventDefault();
-																			open(m.id);
-																		}
-																	}}
-																	onfocus={() => (cursor = m.id)}
-																>
-																	{#if !m.read}
-																		<span class="sr-only">Ungelesen: </span>
-																	{/if}
-																	{m.subject || '(kein Betreff)'}
-																</a>
 																<span
-																	class="flex items-center gap-1.5 text-xs text-muted-foreground"
+																	class={cn(
+																		'min-w-0 flex-1 truncate text-sm',
+																		m.read ? 'text-foreground/80' : 'font-semibold'
+																	)}
+																	title={m.from.address}
 																>
-																	{#if m.answered}
-																		<Reply class="size-3 shrink-0" aria-label="Beantwortet" />
-																	{/if}
-																	{#if m.attachmentCount}
-																		<Paperclip
-																			class="size-3 shrink-0"
-																			aria-label={`${m.attachmentCount} Anhänge`}
-																		/>
-																	{/if}
-																	{#if m.spam}
-																		<Badge variant="warning">Spam</Badge>
-																	{/if}
-																	{#if view === 'trash' && m.folderId && current}
-																		<span class="inline-flex shrink-0 items-center gap-0.5">
-																			<Folder class="size-3" aria-hidden="true" />
-																			{folderName(current, m.folderId)}
-																		</span>
-																	{/if}
-																	<span class="truncate">{m.snippet}</span>
+																	{sender}
 																</span>
-															</div>
-															<!-- Schnellaktionen beim Überfahren (Tastatur: Kürzel bzw. Rechtsklick-Menü) -->
-															{#if !isCoarse}
-																<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-																<div
-																	class="absolute top-1.5 right-2 hidden items-center gap-0.5 rounded-md border bg-background p-0.5 shadow-sm group-hover:flex"
-																	onclick={(e) => e.stopPropagation()}
+																<time
+																	class={cn(
+																		'shrink-0 text-xs tabular-nums group-hover:invisible',
+																		m.read ? 'text-muted-foreground' : 'font-medium text-foreground'
+																	)}
+																	datetime={m.receivedAt}
+																	title={formatDateTime(m.receivedAt)}
 																>
-																	{#if view === 'trash'}
-																		<Button
-																			size="icon-sm"
-																			variant="ghost"
-																			title="Wiederherstellen"
-																			aria-label="Wiederherstellen"
-																			tabindex={-1}
-																			onclick={() => bulk('restore', [m.id])}
-																		>
-																			<Undo2 class="size-4" />
-																		</Button>
-																	{:else}
-																		<Button
-																			size="icon-sm"
-																			variant="ghost"
-																			title={m.read
-																				? 'Als ungelesen markieren (u)'
-																				: 'Als gelesen markieren (u)'}
-																			aria-label={m.read
-																				? 'Als ungelesen markieren'
-																				: 'Als gelesen markieren'}
-																			tabindex={-1}
-																			onclick={() => bulk(m.read ? 'unread' : 'read', [m.id])}
-																		>
-																			{#if m.read}
-																				<Mail class="size-4" />
-																			{:else}
-																				<MailOpen class="size-4" />
-																			{/if}
-																		</Button>
-																		{#if canSort}
-																			<Button
-																				size="icon-sm"
-																				variant="ghost"
-																				title="Verschieben nach …"
-																				aria-label="Verschieben nach …"
-																				tabindex={-1}
-																				onclick={() => openMoveMails([m.id])}
-																			>
-																				<FolderInput class="size-4" />
-																			</Button>
+																	{formatShortDate(m.receivedAt)}
+																</time>
+															</div>
+															<a
+																class={cn(
+																	'block truncate text-sm hover:underline',
+																	!m.read && 'font-semibold'
+																)}
+																href={`${BASE}/inbox/${m.id}`}
+																draggable="false"
+																onclick={(e) => {
+																	e.stopPropagation();
+																	if (wide) {
+																		e.preventDefault();
+																		open(m.id);
+																	}
+																}}
+																onfocus={() => (cursor = m.id)}
+															>
+																{#if !m.read}
+																	<span class="sr-only">Ungelesen: </span>
+																{/if}
+																{m.subject || '(kein Betreff)'}
+															</a>
+															<span class="flex items-center gap-1.5 text-xs text-muted-foreground">
+																{#if m.answered}
+																	<Reply class="size-3 shrink-0" aria-label="Beantwortet" />
+																{/if}
+																{#if m.attachmentCount}
+																	<Paperclip
+																		class="size-3 shrink-0"
+																		aria-label={`${m.attachmentCount} Anhänge`}
+																	/>
+																{/if}
+																{#if m.spam}
+																	<Badge variant="warning">Spam</Badge>
+																{/if}
+																{#if view === 'trash' && m.folderId && current}
+																	<span class="inline-flex shrink-0 items-center gap-0.5">
+																		<Folder class="size-3" aria-hidden="true" />
+																		{folderName(current, m.folderId)}
+																	</span>
+																{/if}
+																<span class="truncate">{m.snippet}</span>
+															</span>
+														</div>
+														<!-- Schnellaktionen beim Überfahren (Tastatur: Kürzel bzw. Rechtsklick-Menü) -->
+														{#if !isCoarse}
+															<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+															<div
+																class="absolute top-1.5 right-2 hidden items-center gap-0.5 rounded-md border bg-background p-0.5 shadow-sm group-hover:flex"
+																onclick={(e) => e.stopPropagation()}
+															>
+																{#if view === 'trash'}
+																	<Button
+																		size="icon-sm"
+																		variant="ghost"
+																		title="Wiederherstellen"
+																		aria-label="Wiederherstellen"
+																		tabindex={-1}
+																		onclick={() => bulk('restore', [m.id])}
+																	>
+																		<Undo2 class="size-4" />
+																	</Button>
+																{:else}
+																	<Button
+																		size="icon-sm"
+																		variant="ghost"
+																		title={m.read
+																			? 'Als ungelesen markieren (u)'
+																			: 'Als gelesen markieren (u)'}
+																		aria-label={m.read
+																			? 'Als ungelesen markieren'
+																			: 'Als gelesen markieren'}
+																		tabindex={-1}
+																		onclick={() => bulk(m.read ? 'unread' : 'read', [m.id])}
+																	>
+																		{#if m.read}
+																			<Mail class="size-4" />
+																		{:else}
+																			<MailOpen class="size-4" />
 																		{/if}
+																	</Button>
+																	{#if canSort}
 																		<Button
 																			size="icon-sm"
 																			variant="ghost"
-																			title={m.spam ? 'Kein Spam' : 'Spam (!)'}
-																			aria-label={m.spam ? 'Kein Spam' : 'Spam'}
+																			title="Verschieben nach …"
+																			aria-label="Verschieben nach …"
 																			tabindex={-1}
-																			onclick={() => markSpam([m.id], !m.spam)}
+																			onclick={() => openMoveMails([m.id])}
 																		>
-																			{#if m.spam}
-																				<ShieldCheck class="size-4" />
-																			{:else}
-																				<ShieldAlert class="size-4" />
-																			{/if}
-																		</Button>
-																		<Button
-																			size="icon-sm"
-																			variant="ghost"
-																			title="In den Papierkorb (#)"
-																			aria-label="In den Papierkorb"
-																			tabindex={-1}
-																			onclick={() => bulk('delete', [m.id])}
-																		>
-																			<Trash2 class="size-4" />
+																			<FolderInput class="size-4" />
 																		</Button>
 																	{/if}
-																</div>
-															{/if}
-														</li>
-													{/each}
-												</ul>
-											</div>
-											<div class="mt-3">{@render pager()}</div>
-										{/if}
-									</div>
-								{/snippet}
-							</ContextMenu.Trigger>
-							<ContextMenu.Content class="w-56">
-								{#if ctxTitle}
-									<ContextMenu.Label>{ctxTitle}</ContextMenu.Label>
+																	<Button
+																		size="icon-sm"
+																		variant="ghost"
+																		title={m.spam ? 'Kein Spam' : 'Spam (!)'}
+																		aria-label={m.spam ? 'Kein Spam' : 'Spam'}
+																		tabindex={-1}
+																		onclick={() => markSpam([m.id], !m.spam)}
+																	>
+																		{#if m.spam}
+																			<ShieldCheck class="size-4" />
+																		{:else}
+																			<ShieldAlert class="size-4" />
+																		{/if}
+																	</Button>
+																	<Button
+																		size="icon-sm"
+																		variant="ghost"
+																		title="In den Papierkorb (#)"
+																		aria-label="In den Papierkorb"
+																		tabindex={-1}
+																		onclick={() => bulk('delete', [m.id])}
+																	>
+																		<Trash2 class="size-4" />
+																	</Button>
+																{/if}
+															</div>
+														{/if}
+													</li>
+												{/each}
+											</ul>
+										</div>
+										<div class="mt-3">{@render pager()}</div>
+									{/if}
+								</div>
+							{/snippet}
+						</ContextMenu.Trigger>
+						<ContextMenu.Content class="w-56">
+							{#if ctxTitle}
+								<ContextMenu.Label>{ctxTitle}</ContextMenu.Label>
+								<ContextMenu.Separator />
+							{/if}
+							{#each ctxEntries as entry (entry.key)}
+								{@const Icon = entry.icon}
+								{#if entry.separator}
 									<ContextMenu.Separator />
 								{/if}
-								{#each ctxEntries as entry (entry.key)}
-									{@const Icon = entry.icon}
-									{#if entry.separator}
-										<ContextMenu.Separator />
-									{/if}
-									<ContextMenu.Item
-										variant={entry.destructive ? 'destructive' : 'default'}
-										onclick={entry.run}
-									>
-										<Icon />
-										{entry.label}
-									</ContextMenu.Item>
-								{/each}
-							</ContextMenu.Content>
-						</ContextMenu.Root>
-					{/if}
-					{#if canSort && !isCoarse && items.length && !selected.length}
-						<p class="text-xs text-muted-foreground">
-							Tipp: Nachrichten auf einen Ordner links ziehen oder mit Rechtsklick verschieben.
-						</p>
-					{/if}
-					{#if boxes.canManage && boxes.lastPoll?.at && boxes.lastPoll.status === 'ok'}
-						<p class="text-xs text-muted-foreground">
-							Letzter Abruf {formatDateTime(boxes.lastPoll.at)}: {boxes.lastPoll.message}
+								<ContextMenu.Item
+									variant={entry.destructive ? 'destructive' : 'default'}
+									onclick={entry.run}
+								>
+									<Icon />
+									{entry.label}
+								</ContextMenu.Item>
+							{/each}
+						</ContextMenu.Content>
+					</ContextMenu.Root>
+				{/if}
+				{#if boxes.canManage && boxes.lastPoll?.at && boxes.lastPoll.status === 'ok'}
+					<p class="px-3 pt-3 text-xs text-muted-foreground">
+						Letzter Abruf {formatDateTime(boxes.lastPoll.at)}: {boxes.lastPoll.message}
+					</p>
+				{/if}
+			{/if}
+		</div>
+	</section>
+
+	{#if wide}
+		<!-- Lesebereich: Mail oder Schreiben -->
+		<section
+			class="min-w-0 flex-1 overflow-y-auto"
+			aria-label={composeQuery !== null ? 'Nachricht schreiben' : 'Nachricht lesen'}
+		>
+			{#if composeQuery !== null}
+				<div class="mx-auto max-w-3xl px-6 py-6">
+					{#key composeQuery}
+						<ComposePage
+							query={composeQuery}
+							embedded
+							onclose={closePane}
+							onsent={() => {
+								closePane();
+								void refresh();
+							}}
+						/>
+					{/key}
+				</div>
+			{:else if reading}
+				<InboxMessagePage
+					id={reading}
+					embedded
+					onleave={() => {
+						closePane();
+						void refresh();
+					}}
+					onchanged={() => void refresh()}
+					oncompose={compose}
+					onopen={open}
+				/>
+			{:else}
+				<div
+					class="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-muted-foreground"
+				>
+					<MailOpen class="size-8 opacity-40" aria-hidden="true" />
+					<p>Wähle links eine Nachricht aus.</p>
+					{#if !isCoarse}
+						<p class="text-xs">
+							<kbd class="rounded border px-1 font-mono">j</kbd> /
+							<kbd class="rounded border px-1 font-mono">k</kbd> blättern ·
+							<kbd class="rounded border px-1 font-mono">?</kbd> alle Kürzel
 						</p>
 					{/if}
 				</div>
-				{#if paneOpen}
-					<!-- Lesebereich: Mail oder Schreiben, eigener Scrollbereich -->
-					<section
-						class="min-w-0 rounded-lg border bg-card p-4 xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)] xl:self-start xl:overflow-y-auto"
-						aria-label={composeQuery !== null ? 'Nachricht schreiben' : 'Nachricht lesen'}
-					>
-						{#if composeQuery !== null}
-							{#key composeQuery}
-								<ComposePage
-									query={composeQuery}
-									embedded
-									onclose={closePane}
-									onsent={() => {
-										closePane();
-										void refresh();
-									}}
-								/>
-							{/key}
-						{:else if reading}
-							<InboxMessagePage
-								id={reading}
-								embedded
-								onleave={() => {
-									closePane();
-									void refresh();
-								}}
-								onchanged={() => void refresh()}
-								oncompose={compose}
-								onopen={open}
-							/>
-						{/if}
-					</section>
-				{/if}
-			</div>
-		{/if}
+			{/if}
+		</section>
 	{/if}
 </div>
 

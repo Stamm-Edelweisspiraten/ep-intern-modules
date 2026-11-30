@@ -63,17 +63,15 @@ test('Posteingang: Postfächer laden einmal, Hinweis ohne IMAP, Reiter zu „Ges
 		if (/\/api\/v1\/modules\/messages\/mailboxes(\?|$)/.test(r.url())) requests++;
 	});
 	await page.goto('/modules/messages');
-	const tabs = page.getByRole('navigation', { name: 'Bereiche der Nachrichten' });
-	await expect(tabs.getByRole('link', { name: 'Posteingang' })).toHaveAttribute(
-		'aria-current',
-		'page'
-	);
+	await expect(page.getByRole('heading', { name: 'Posteingang', exact: true })).toBeVisible();
 	await expect(page.getByText(/Posteingang ist noch nicht eingerichtet/)).toBeVisible();
 	// Begründete feste Wartezeit (#75): Eine Effekt-Endlosschleife zeigt sich nur über die Zeit.
 	await page.waitForTimeout(1500);
 	expect(requests).toBe(1);
-	await tabs.getByRole('link', { name: 'Gesendet' }).click();
+	// Posteingang ist ein Mailprogramm ohne Reiter; der Verlauf hängt links unten
+	await page.getByRole('link', { name: 'Alle gesendeten Nachrichten' }).click();
 	await page.waitForURL(/\/modules\/messages\/sent$/);
+	const tabs = page.getByRole('navigation', { name: 'Bereiche der Nachrichten' });
 	await expect(tabs.getByRole('link', { name: 'Gesendet' })).toHaveAttribute(
 		'aria-current',
 		'page'

@@ -19,7 +19,13 @@ import {
 	userLabel
 } from '$lib/sdk/server';
 import { folderPathOf, mailboxStats } from './folders.service';
-import { inboxDocument, inlineCidImages, neutralizeLinks, quoteForEditor } from './html';
+import {
+	inboxDocument,
+	inlineCidImages,
+	neutralizeLinks,
+	PLAIN_TEXT_HTML_PREFIX,
+	quoteForEditor
+} from './html';
 import { serverMoveMails } from './imap-sync.service';
 import { loadInboxConfig, pollSoon } from './inbound.service';
 import { notifyNewMail } from './inbox-notify.service';
@@ -449,6 +455,8 @@ export async function getInboxMessage(ctx: RequestContext, id: string): Promise<
 		to: addresses(row.to_list),
 		cc: addresses(row.cc_list),
 		replyTo: strOrNull(row.reply_to),
+		// Reine Textmail: direkt als Text anzeigen (ohne Rahmen, im Farbschema der App)
+		plainText: str(row.body_html).startsWith(PLAIN_TEXT_HTML_PREFIX) ? str(row.body_text) : null,
 		// Spam: Links nicht klickbar
 		document: inboxDocument(
 			inlineCidImages(
