@@ -416,3 +416,12 @@ Nutzerwunsch: bestehende Postfächer mit tausenden Mails sollen schnell übernom
   Gesendet/Papierkorb) lassen sich nicht löschen/umbenennen (422). Ordner-Löschen nimmt auch zu tiefe Server-Unterordner mit. Umbenennen zählt
   Zeichen in SQL (`char_length`, Emoji). Anlegen prüft unter der Sperre, ob der Abgleich den Ordner schon angelegt hat. Gelesen/Stern gehen im
   Hintergrund an den Server (Fehler nur protokolliert, kein erneuter Versuch). Entwürfe: Senden/Verwerfen warten auf ein laufendes Speichern.
+
+## Spaltenbreiten, aufklappbare Postfächer, Mobil-Ansicht (2026-11-30, keine Migration)
+- Linke Spalte: bei mehreren Postfächern ist jedes aufklappbar (Pfeil) und zeigt darunter seine Ordner (`MailboxTree` `flat`) und „Ordner anlegen“;
+  „Eigene Ordner“ gibt es nur noch bei genau einem Postfach. Ohne gespeicherten Zustand ist das gewählte Postfach aufgeklappt.
+- Spaltenbreiten Ordnerspalte | Mailliste per Ziehen an der Kante (`ColumnResizer.svelte`, `role="separator"`, Pfeiltasten/Pos1/Ende, Doppelklick =
+  Standard); Lesebereich behält ≥ 400 px. Breiten und aufgeklappte Postfächer in `localStorage` `messages:inbox-layout:<userId>` (je Person und Gerät,
+  nicht serverseitig).
+- Mobil (< `lg`): Menü-Knopf links vom Titel öffnet die **komplette Seitenleiste** als Schublade von links (Ansichten, Postfächer, Ordner, Kategorien,
+  Werkzeuge) statt nur des Baums; „N ungelesen“ erst ab `sm`.
