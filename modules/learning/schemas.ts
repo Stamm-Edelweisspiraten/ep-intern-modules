@@ -26,6 +26,16 @@ export const MAX_CLOZE_TEXT = 5000;
 export const MAX_GAPS = 30;
 export const MIN_PAIRS = 2;
 export const MAX_PAIRS = 12;
+export const MIN_OPTIONS = 2;
+export const MAX_OPTIONS = 10;
+export const MAX_STATEMENTS = 20;
+export const MIN_ORDER_ITEMS = 2;
+export const MAX_ORDER_ITEMS = 12;
+export const MIN_CATEGORIES = 2;
+export const MAX_CATEGORIES = 6;
+export const MAX_CATEGORY_ITEMS = 24;
+/** Obergrenze für Schlüssel in Antworten (größte Item-Liste) */
+const MAX_ANSWER_KEYS = MAX_CATEGORY_ITEMS;
 export const MAX_UNITS = 100;
 export const MAX_PATHS = 100;
 export const MAX_TASKS = 100;
@@ -41,13 +51,28 @@ export const IMAGE_CONTENT_TYPES = [
 export const IMAGE_VARIANTS = ['thumb', 'web'] as const;
 export type ImageVariant = (typeof IMAGE_VARIANTS)[number];
 
-export const TASK_TYPES = ['text', 'cloze', 'math', 'match'] as const;
+export const TASK_TYPES = [
+	'info',
+	'text',
+	'cloze',
+	'math',
+	'choice',
+	'truefalse',
+	'match',
+	'order',
+	'categorize'
+] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 export const TASK_TYPE_LABELS: Record<TaskType, string> = {
+	info: 'Info (Text/Bild)',
 	text: 'Textaufgabe',
 	cloze: 'Lückentext',
-	math: 'Rechenaufgabe',
-	match: 'Zuordnen'
+	math: 'Rechen-/Schätzaufgabe',
+	choice: 'Multiple Choice',
+	truefalse: 'Wahr / Falsch',
+	match: 'Paare zuordnen',
+	order: 'Reihenfolge',
+	categorize: 'Kategorien zuordnen'
 };
 
 /** URL eines Pfad-Bildes (Leitung und Lernende; Server prüft den Zugriff) */
@@ -103,6 +128,8 @@ export type MatchItem = z.infer<typeof matchItem>;
 const promptHtml = z.string().max(MAX_PROMPT).default('');
 
 export const taskInput = z.discriminatedUnion('type', [
+	/** Nur Text/Bilder ohne Aufgabe (zählt nach „Weiter“ als erledigt) */
+	z.object({ type: z.literal('info'), promptHtml }),
 	/** Freitext, richtig wenn (normalisiert) gleich einer der erlaubten Antworten */
 	z.object({
 		type: z.literal('text'),
@@ -139,10 +166,67 @@ export const taskInput = z.discriminatedUnion('type', [
 			.array(z.object({ left: matchItem, right: matchItem }))
 			.min(MIN_PAIRS, `Mindestens ${MIN_PAIRS} Paare`)
 			.max(MAX_PAIRS, `Höchstens ${MAX_PAIRS} Paare`)
+	}),
+	/** Multiple Choice: `multiple = false` → genau eine richtige Option */
+	z
+		.object({
+			type: z.literal('choice'),
+			promptHtml,
+			multiple: z.boolean().default(false),
+			options: z
+				.array(z.object({ item: matchItem, correct: z.boolean() }))
+				.min(MIN_OPTIONS, `Mindestens ${MIN_OPTIONS} Antworten`)
+				.max(MAX_OPTIONS, `Höchstens ${MAX_OPTIONS} Antworten`)
+		})
+		.refine(
+			(t) => {
+				const n = t.options.filter((o) => o.correct).length;
+				return t.multiple ? n >= 1 : n === 1;
+			},
+			{
+				message: 'Einfachauswahl: genau eine richtige Antwort; Mehrfachauswahl: mindestens eine',
+				path: ['options']
+			}
+		),
+	/** Aussagen als wahr/falsch einordnen */
+	z.object({
+		type: z.literal('truefalse'),
+		promptHtml,
+		statements: z
+			.array(z.object({ text: answerText, true: z.boolean() }))
+			.min(1, 'Mindestens eine Aussage')
+			.max(MAX_STATEMENTS, `Höchstens ${MAX_STATEMENTS} Aussagen`)
+	}),
+	/** Elemente in der richtigen Reihenfolge (so eingegeben); Lernende sehen sie gemischt */
+	z.object({
+		type: z.literal('order'),
+		promptHtml,
+		items: z
+			.array(matchItem)
+			.min(MIN_ORDER_ITEMS, `Mindestens ${MIN_ORDER_ITEMS} Elemente`)
+			.max(MAX_ORDER_ITEMS, `Höchstens ${MAX_ORDER_ITEMS} Elemente`)
+	}),
+	/** Elemente in Kategorien sortieren */
+	z.object({
+		type: z.literal('categorize'),
+		promptHtml,
+		categories: z
+			.array(
+				z.object({
+					name: z.string().trim().min(1, 'Name der Kategorie fehlt').max(MAX_TITLE),
+					items: z.array(matchItem).max(MAX_CATEGORY_ITEMS)
+				})
+			)
+			.min(MIN_CATEGORIES, `Mindestens ${MIN_CATEGORIES} Kategorien`)
+			.max(MAX_CATEGORIES, `Höchstens ${MAX_CATEGORIES} Kategorien`)
+			.refine((cs) => {
+				const n = cs.reduce((sum, c) => sum + c.items.length, 0);
+				return n >= 2 && n <= MAX_CATEGORY_ITEMS;
+			}, `Insgesamt 2 bis ${MAX_CATEGORY_ITEMS} Elemente`)
 	})
 ]);
 export type TaskInput = z.infer<typeof taskInput>;
-/** Aufgabe ohne `promptHtml` (Lösungs-/Bearbeitungsdaten je Typ) */
+/** Bearbeitungsdaten einer Aufgabe inkl. Lösung (= `TaskInput`) */
 export type TaskData = TaskInput;
 
 // ---------------------------------------------------------------------------
@@ -156,14 +240,30 @@ export interface MatchSlot {
 }
 
 export type LearnerContent =
+	| { type: 'info' }
 	| { type: 'text' }
 	/** Textstücke zwischen den Lücken: `parts.length = Lücken + 1` */
 	| { type: 'cloze'; parts: string[] }
 	| { type: 'math'; unit: string | null }
 	/** `right` ist gemischt */
-	| { type: 'match'; left: MatchSlot[]; right: MatchSlot[] };
+	| { type: 'match'; left: MatchSlot[]; right: MatchSlot[] }
+	/** Optionen in der Reihenfolge der Leitung */
+	| { type: 'choice'; multiple: boolean; options: MatchSlot[] }
+	| { type: 'truefalse'; statements: { id: string; text: string }[] }
+	/** gemischt */
+	| { type: 'order'; items: MatchSlot[] }
+	/** `items` gemischt */
+	| { type: 'categorize'; categories: { id: string; name: string }[]; items: MatchSlot[] };
+
+const slotId = z.string().max(64);
+const answerKeys = <T extends z.ZodTypeAny>(value: T) =>
+	z
+		.record(slotId, value)
+		.refine((r) => Object.keys(r).length <= MAX_ANSWER_KEYS, 'Zu viele Einträge');
 
 export const answerInput = z.discriminatedUnion('type', [
+	/** „Gelesen“ */
+	z.object({ type: z.literal('info') }),
 	z.object({ type: z.literal('text'), text: z.string().max(MAX_ANSWER) }),
 	z.object({ type: z.literal('cloze'), gaps: z.array(z.string().max(MAX_ANSWER)).max(MAX_GAPS) }),
 	/** Komma oder Punkt als Dezimaltrenner */
@@ -171,10 +271,15 @@ export const answerInput = z.discriminatedUnion('type', [
 	/** linke Slot-ID → rechte Slot-ID */
 	z.object({
 		type: z.literal('match'),
-		pairs: z
-			.record(z.string().max(64), z.string().max(64))
-			.refine((r) => Object.keys(r).length <= MAX_PAIRS, `Höchstens ${MAX_PAIRS} Paare`)
-	})
+		pairs: answerKeys(slotId)
+	}),
+	z.object({ type: z.literal('choice'), selected: z.array(slotId).max(MAX_OPTIONS) }),
+	/** Aussage-ID → wahr? */
+	z.object({ type: z.literal('truefalse'), values: answerKeys(z.boolean()) }),
+	/** Slot-IDs in der gewählten Reihenfolge */
+	z.object({ type: z.literal('order'), order: z.array(slotId).max(MAX_ORDER_ITEMS) }),
+	/** Item-ID → Kategorie-ID */
+	z.object({ type: z.literal('categorize'), assign: answerKeys(slotId) })
 ]);
 export type AnswerInput = z.infer<typeof answerInput>;
 
@@ -186,7 +291,10 @@ export const learnPathQuery = z.object({ member: z.string().min(1).max(100) });
 
 export interface AnswerResult {
 	correct: boolean;
-	/** je Lücke (cloze) bzw. je linkem Slot in Reihenfolge (match); sonst ein Eintrag */
+	/**
+	 * je Lücke (cloze), linkem Slot (match), Option (choice), Aussage (truefalse), Position (order) bzw.
+	 * Item in `content.items`-Reihenfolge (categorize); sonst ein Eintrag
+	 */
 	details: boolean[];
 	tries: number;
 }
@@ -286,6 +394,15 @@ export interface LearnPath {
 	member: { id: string; name: string };
 	tasks: LearnTask[];
 }
+
+/** Vorschau für die Leitung (auch Entwürfe): wie `LearnPath`, je Aufgabe die richtige Antwort für „Lösung zeigen“ */
+export interface PreviewPath extends Omit<LearnPath, 'tasks'> {
+	published: boolean;
+	tasks: (LearnTask & { solution: AnswerInput })[];
+}
+
+/** `POST /preview/tasks/:id/answer` – prüft, speichert nichts */
+export const previewAnswerInput = z.object({ answer: answerInput });
 
 // ---------------------------------------------------------------------------
 // Reine Helfer (Client + Server)

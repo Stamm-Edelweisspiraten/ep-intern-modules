@@ -4,6 +4,7 @@
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import ArrowUp from '@lucide/svelte/icons/arrow-up';
 	import ChartColumn from '@lucide/svelte/icons/chart-column';
+	import Eye from '@lucide/svelte/icons/eye';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import Plus from '@lucide/svelte/icons/plus';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
@@ -34,6 +35,7 @@
 		MAX_TITLE,
 		TASK_TYPES,
 		TASK_TYPE_LABELS,
+		parseCloze,
 		pathInput,
 		type ManagePath,
 		type ManageTask,
@@ -160,14 +162,49 @@
 		path.taskCount = path.tasks.length;
 	}
 
-	function summary(t: ManageTask): string {
-		const d = t.data;
-		const prompt = plainText(d.promptHtml ?? '', 120);
-		if (prompt) return prompt;
-		if (d.type === 'cloze') return d.text.length > 120 ? `${d.text.slice(0, 120)} …` : d.text;
-		if (d.type === 'match') return `${d.pairs.length} Paare`;
-		return 'Ohne Aufgabentext';
+	const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+	/** Kurzinfo zur Lösung je Typ */
+	function detail(d: ManageTask['data']): string {
+		switch (d.type) {
+			case 'info':
+				return '';
+			case 'text':
+				return count(d.answers.length, 'erlaubte Antwort', 'erlaubte Antworten');
+			case 'cloze':
+				return count(parseCloze(d.text).gaps.length, 'Lücke', 'Lücken');
+			case 'math':
+				return `Ergebnis ${String(d.value).replace('.', ',')}${d.unit ? ` ${d.unit}` : ''}${d.tolerance ? ` ± ${String(d.tolerance).replace('.', ',')}` : ''}`;
+			case 'choice':
+				return `${count(d.options.length, 'Antwort', 'Antworten')}, ${d.options.filter((o) => o.correct).length} richtig`;
+			case 'truefalse':
+				return count(d.statements.length, 'Aussage', 'Aussagen');
+			case 'match':
+				return count(d.pairs.length, 'Paar', 'Paare');
+			case 'order':
+				return count(d.items.length, 'Element', 'Elemente');
+			case 'categorize':
+				return `${count(d.categories.length, 'Kategorie', 'Kategorien')}, ${count(
+					d.categories.reduce((n, c) => n + c.items.length, 0),
+					'Element',
+					'Elemente'
+				)}`;
+		}
 	}
+
+	function summary(t: ManageTask): string {
+		const prompt = plainText(t.data.promptHtml ?? '', 120);
+		return (
+			[prompt, detail(t.data)].filter(Boolean).join(' · ') ||
+			(t.data.type === 'info' ? 'Ohne Inhalt' : 'Ohne Aufgabentext')
+		);
+	}
+
+	/** Auswahl beim Hinzufügen: reine Inhalte getrennt von prüfbaren Aufgaben */
+	const typeGroups: { label: string; types: TaskType[] }[] = [
+		{ label: 'Inhalt', types: ['info'] },
+		{ label: 'Aufgaben', types: TASK_TYPES.filter((t) => t !== 'info') }
+	];
 </script>
 
 <PageTitle title={path?.title ?? 'Lernpfad'} />
@@ -200,6 +237,9 @@
 						<Badge variant={path.published ? 'success' : 'outline'}>
 							{path.published ? 'Veröffentlicht' : 'Entwurf'}
 						</Badge>
+						<Button variant="outline" href={`${BASE}/manage/paths/${path.id}/preview`}>
+							<Eye /> Vorschau
+						</Button>
 						<Button variant="outline" href={`${BASE}/manage/paths/${path.id}/progress`}>
 							<ChartColumn /> Fortschritt
 						</Button>
@@ -248,15 +288,21 @@
 							<Button {...props}><Plus /> Aufgabe hinzufügen</Button>
 						{/snippet}
 					</DropdownMenu.Trigger>
-					<DropdownMenu.Content align="end" class="w-48">
-						{#each TASK_TYPES as type (type)}
-							<DropdownMenu.Item
-								onclick={() => {
-									editing = null;
-									newType = type;
-									editorOpen = true;
-								}}>{TASK_TYPE_LABELS[type]}</DropdownMenu.Item
-							>
+					<DropdownMenu.Content align="end" class="w-56">
+						{#each typeGroups as group, g (group.label)}
+							{#if g > 0}<DropdownMenu.Separator />{/if}
+							<DropdownMenu.Group>
+								<DropdownMenu.GroupHeading>{group.label}</DropdownMenu.GroupHeading>
+								{#each group.types as type (type)}
+									<DropdownMenu.Item
+										onclick={() => {
+											editing = null;
+											newType = type;
+											editorOpen = true;
+										}}>{TASK_TYPE_LABELS[type]}</DropdownMenu.Item
+									>
+								{/each}
+							</DropdownMenu.Group>
 						{/each}
 					</DropdownMenu.Content>
 				</DropdownMenu.Root>
@@ -266,7 +312,7 @@
 			{#if path.tasks.length === 0}
 				<EmptyState
 					title="Noch keine Aufgaben"
-					description="Füge die erste Aufgabe hinzu: Textaufgabe, Lückentext, Rechenaufgabe oder Zuordnen."
+					description="Füge den ersten Inhalt oder die erste Aufgabe hinzu, z. B. Multiple Choice, Lückentext oder Reihenfolge."
 				/>
 			{:else}
 				<ol class="space-y-2">

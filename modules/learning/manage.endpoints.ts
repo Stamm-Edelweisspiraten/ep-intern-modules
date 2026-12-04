@@ -24,7 +24,7 @@ import {
 	requireGroup,
 	requireManaged
 } from './access';
-import { buildTask, type StoredSolution } from './grading';
+import { buildTask, grade, itemImageIds, solutionAnswer, type StoredSolution } from './grading';
 import { imageFilePaths } from './images.endpoints';
 import { db, removeFiles } from './files';
 import {
@@ -36,13 +36,17 @@ import {
 	idParams,
 	orderInput,
 	pathInput,
+	previewAnswerInput,
 	taskInput,
 	unitInput,
+	type AnswerResult,
 	type GroupRef,
+	type LearnerContent,
 	type ManagePath,
 	type ManageTask,
 	type PathProgress,
 	type PathSummary,
+	type PreviewPath,
 	type TaskInput,
 	type TaskType,
 	type Unit
@@ -152,7 +156,7 @@ const nextPosition = (table: 'units' | 'paths' | 'tasks', where: SQL) =>
 	sql`(SELECT COALESCE(MAX(position), -1) + 1 FROM ${sql.identifier(table)} WHERE ${where})`;
 
 /**
- * Aufgabentext bereinigen und alle verwendeten Bilder (Text + Zuordnung) gegen die Bilder des Pfads prüfen (422).
+ * Aufgabentext bereinigen und alle verwendeten Bilder (Text + Items) gegen die Bilder des Pfads prüfen (422).
  * Gibt die Eingabe mit bereinigtem `promptHtml` zurück.
  */
 async function cleanTask(tx: Tx, pathId: string, input: TaskInput): Promise<TaskInput> {
@@ -162,14 +166,7 @@ async function cleanTask(tx: Tx, pathId: string, input: TaskInput): Promise<Task
 			String(r.id)
 		)
 	);
-	const used = richTextImageIds(promptHtml);
-	if (input.type === 'match') {
-		for (const pair of input.pairs) {
-			for (const item of [pair.left, pair.right]) {
-				if (item.kind === 'image') used.push(item.imageId);
-			}
-		}
-	}
+	const used = [...richTextImageIds(promptHtml), ...itemImageIds(input)];
 	if (used.some((id) => !own.has(id))) {
 		throw errors.validation([
 			{ path: ['promptHtml'], message: 'Bild gehört nicht zu diesem Lernpfad' }
@@ -410,6 +407,71 @@ export const manageEndpoints: AnyApiEndpoint[] = [
 		}
 	}),
 	defineEndpoint({
+		method: 'GET',
+		path: '/paths/:id/preview',
+		summary: 'Vorschau wie für Lernende (auch Entwürfe), je Aufgabe mit richtiger Antwort',
+		tags,
+		permission,
+		params: idParams,
+		handler: async ({ ctx, params }): Promise<PreviewPath> => {
+			const groups = await manageableGroups(ctx);
+			return db().transaction(async (tx) => {
+				await requireManaged(tx, groups, 'path', params.id);
+				const [p] = await rowsOf(
+					tx,
+					sql`SELECT p.id, p.title, p.description, p.published, u.title AS unit_title
+						FROM paths p JOIN units u ON u.id = p.unit_id WHERE p.id = ${params.id}`
+				);
+				const tasks = await rowsOf(
+					tx,
+					sql`SELECT id, position, prompt_html, content, solution FROM tasks
+						WHERE path_id = ${params.id} ORDER BY position, created_at, id`
+				);
+				return {
+					id: String(p!.id),
+					title: String(p!.title),
+					description: str(p!.description),
+					unitTitle: String(p!.unit_title),
+					published: p!.published === true,
+					member: { id: '', name: 'Vorschau' },
+					tasks: tasks.map((t) => {
+						const content = jsonOf<LearnerContent>(t.content);
+						return {
+							id: String(t.id),
+							position: num(t.position),
+							promptHtml: String(t.prompt_html ?? ''),
+							content,
+							answer: null,
+							solution: solutionAnswer(jsonOf<StoredSolution>(t.solution), content)
+						};
+					})
+				};
+			});
+		}
+	}),
+	defineEndpoint({
+		method: 'POST',
+		path: '/preview/tasks/:id/answer',
+		summary: 'Antwort in der Vorschau prüfen (speichert nichts)',
+		tags,
+		permission,
+		params: idParams,
+		body: previewAnswerInput,
+		handler: async ({ ctx, params, body }): Promise<AnswerResult> => {
+			const groups = await manageableGroups(ctx);
+			const [t] = await db().transaction(async (tx) => {
+				await requireManaged(tx, groups, 'task', params.id);
+				return rowsOf(tx, sql`SELECT content, solution FROM tasks WHERE id = ${params.id}`);
+			});
+			const result = grade(
+				jsonOf<StoredSolution>(t!.solution),
+				jsonOf<LearnerContent>(t!.content),
+				body.answer
+			);
+			return { ...result, tries: 1 };
+		}
+	}),
+	defineEndpoint({
 		method: 'PUT',
 		path: '/paths/:id/tasks/order',
 		summary: 'Reihenfolge der Aufgaben eines Lernpfads',
@@ -433,7 +495,7 @@ export const manageEndpoints: AnyApiEndpoint[] = [
 		path: '/paths/:id/tasks',
 		summary: 'Aufgabe anlegen (mit Musterlösung)',
 		description:
-			'Bilder im Aufgabentext und in Zuordnungen müssen zu diesem Lernpfad gehören (sonst 422).',
+			'Bilder im Aufgabentext und in Items (Zuordnung, Auswahl, Reihenfolge, Kategorien) müssen zu diesem Lernpfad gehören (sonst 422).',
 		tags,
 		permission,
 		params: idParams,

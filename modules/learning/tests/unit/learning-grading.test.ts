@@ -1,6 +1,6 @@
 /** Lernen: Aufgaben aufbereiten und prüfen (rein) */
 import { describe, expect, it } from 'vitest';
-import { buildTask, grade } from '$modules/learning/grading';
+import { buildTask, grade, itemImageIds, solutionAnswer } from '$modules/learning/grading';
 import { parseCloze, parseNumber, taskInput, type TaskInput } from '$modules/learning/schemas';
 
 let n = 0;
@@ -89,5 +89,112 @@ describe('learning: grade', () => {
 	it('falscher Antworttyp ist falsch', () => {
 		const t = built({ type: 'text', promptHtml: '', answers: ['a'] });
 		expect(grade(t.solution, t.content, { type: 'math', value: '1' }).correct).toBe(false);
+	});
+});
+
+describe('learning: neue Typen und Lösung', () => {
+	const img = '00000000-0000-4000-8000-000000000002';
+	const t = (text: string) => ({ kind: 'text' as const, text });
+	const all: TaskInput[] = [
+		{ type: 'info', promptHtml: '<p>Hallo</p>' },
+		{ type: 'text', promptHtml: '', answers: ['a'] },
+		{ type: 'cloze', promptHtml: '', text: 'x [[y|z]] [[w]]' },
+		{ type: 'math', promptHtml: '', value: 2.5, tolerance: 0, unit: null },
+		{
+			type: 'match',
+			promptHtml: '',
+			pairs: [
+				{ left: t('a'), right: t('b') },
+				{ left: t('c'), right: t('d') }
+			]
+		},
+		{
+			type: 'choice',
+			promptHtml: '',
+			multiple: true,
+			options: [
+				{ item: t('ja'), correct: true },
+				{ item: { kind: 'image', imageId: img }, correct: true },
+				{ item: t('nein'), correct: false }
+			]
+		},
+		{
+			type: 'truefalse',
+			promptHtml: '',
+			statements: [
+				{ text: 'A', true: true },
+				{ text: 'B', true: false }
+			]
+		},
+		{ type: 'order', promptHtml: '', items: [t('1'), t('2'), t('3')] },
+		{
+			type: 'categorize',
+			promptHtml: '',
+			categories: [
+				{ name: 'essbar', items: [t('Apfel'), t('Brot')] },
+				{ name: 'giftig', items: [t('Fliegenpilz')] }
+			]
+		}
+	];
+
+	it.each(all.map((d) => [d.type, d] as const))('%s: Lösung ist richtig', (_type, data) => {
+		const b = buildTask(data, ids, Math.random);
+		expect(grade(b.solution, b.content, solutionAnswer(b.solution, b.content)).correct).toBe(true);
+	});
+
+	it('Inhalt der Lernenden verrät keine Lösung', () => {
+		for (const data of all) {
+			const json = JSON.stringify(buildTask(data, ids, Math.random).content);
+			expect(json).not.toMatch(/correct|"true"|"false"/);
+		}
+	});
+
+	it('choice: falsche Auswahl je Option markiert', () => {
+		const b = built(all[5]!);
+		if (b.content.type !== 'choice') throw new Error('Typ');
+		const [o0, , o2] = b.content.options;
+		expect(grade(b.solution, b.content, { type: 'choice', selected: [o0!.id, o2!.id] })).toEqual({
+			correct: false,
+			details: [true, true, false]
+		});
+	});
+
+	it('order: gemischt und je Position geprüft', () => {
+		const b = built(all[7]!);
+		if (b.content.type !== 'order') throw new Error('Typ');
+		const shown = b.content.items.map((s) => (s.item.kind === 'text' ? s.item.text : ''));
+		expect(shown).not.toEqual(['1', '2', '3']);
+		const r = grade(b.solution, b.content, {
+			type: 'order',
+			order: b.content.items.map((s) => s.id)
+		});
+		expect(r.correct).toBe(false);
+	});
+
+	it('choice: leere Auswahl ist falsch und verrät keine richtige Option', () => {
+		const b = built(all[5]!);
+		expect(grade(b.solution, b.content, { type: 'choice', selected: [] })).toEqual({
+			correct: false,
+			details: [true, true, true]
+		});
+	});
+
+	it('truefalse: fehlende Angabe ist falsch', () => {
+		const b = built(all[6]!);
+		if (b.content.type !== 'truefalse') throw new Error('Typ');
+		const [s0] = b.content.statements;
+		expect(
+			grade(b.solution, b.content, { type: 'truefalse', values: { [s0!.id]: true } }).details
+		).toEqual([true, false]);
+	});
+
+	it('Validierung: Einfachauswahl braucht genau eine richtige Antwort', () => {
+		const bad = { ...all[5]!, multiple: false };
+		expect(taskInput.safeParse(bad).success).toBe(false);
+	});
+
+	it('itemImageIds', () => {
+		expect(itemImageIds(all[5]!)).toEqual([img]);
+		expect(itemImageIds(all[0]!)).toEqual([]);
 	});
 });

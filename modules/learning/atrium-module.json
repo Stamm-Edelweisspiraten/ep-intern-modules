@@ -2,8 +2,8 @@
 	"schema": 1,
 	"id": "learning",
 	"name": "Lernen",
-	"description": "Lernpfade für Gruppen: Einheiten, Aufgaben (Text, Lückentext, Rechnen, Zuordnen) mit automatischer Prüfung",
-	"version": "1.0.0",
+	"description": "Lernpfade für Gruppen: Einheiten, Aufgaben (Info, Text, Lückentext, Rechnen, Multiple Choice, Wahr/Falsch, Zuordnen, Reihenfolge, Kategorien) mit automatischer Prüfung",
+	"version": "1.1.0",
 	"core": ">=2.0.0-0 <3.0.0",
 	"dependencies": {
 		"members": {

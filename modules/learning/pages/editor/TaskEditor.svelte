@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
-	import ImagePlus from '@lucide/svelte/icons/image-plus';
 	import Plus from '@lucide/svelte/icons/plus';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import { apiFetch } from '$lib/sdk/client';
@@ -12,7 +11,7 @@
 	import { RichTextEditor } from '$lib/components/ui/rich-text-editor';
 	import { Textarea } from '$lib/components/ui/textarea';
 	import { FormField } from '$lib/components/layout';
-	import { BUSY_SAVE, BUSY_UPLOAD } from '$lib/components/layout/busy';
+	import { BUSY_SAVE } from '$lib/components/layout/busy';
 	import {
 		BASE,
 		IMAGE_CONTENT_TYPES,
@@ -20,18 +19,21 @@
 		MAX_ANSWERS,
 		MAX_CLOZE_TEXT,
 		MAX_IMAGE_BYTES,
-		MAX_PAIRS,
-		MIN_PAIRS,
 		TASK_TYPE_LABELS,
 		imageUrl,
 		parseCloze,
 		parseNumber,
 		taskInput,
 		type ManageTask,
-		type MatchItem,
 		type TaskType
 	} from '../../schemas';
 	import { errorText } from '../manage';
+	import CategorizeEditor from './CategorizeEditor.svelte';
+	import ChoiceEditor from './ChoiceEditor.svelte';
+	import { missingImage, side, toItem, type Side } from './ItemInput.svelte';
+	import MatchEditor from './MatchEditor.svelte';
+	import OrderEditor from './OrderEditor.svelte';
+	import TrueFalseEditor from './TrueFalseEditor.svelte';
 
 	let {
 		open = $bindable(false),
@@ -48,10 +50,6 @@
 		onsaved: (task: ManageTask) => void;
 	} = $props();
 
-	/** Eine Seite einer Zuordnung; Text und Bild bleiben beim Umschalten erhalten */
-	type Side = { kind: 'text' | 'image'; text: string; imageId: string | null };
-	type Pair = { left: Side; right: Side };
-
 	let kind = $state<TaskType>('text');
 	let promptHtml = $state('');
 	let answers = $state<string[]>(['']);
@@ -59,17 +57,16 @@
 	let value = $state('');
 	let tolerance = $state('');
 	let unit = $state('');
-	let pairs = $state<Pair[]>([]);
+	let pairs = $state<{ left: Side; right: Side }[]>([]);
+	let multiple = $state(false);
+	let options = $state<{ item: Side; correct: boolean }[]>([]);
+	let statements = $state<{ text: string; true: boolean }[]>([]);
+	let items = $state<Side[]>([]);
+	let categories = $state<{ name: string; items: Side[] }[]>([]);
 	let error = $state('');
 	let busy = $state(false);
-	let uploading = $state<Side | null>(null);
-	let fileInput = $state<HTMLInputElement | null>(null);
-
-	const side = (item?: MatchItem): Side =>
-		item?.kind === 'image'
-			? { kind: 'image', text: '', imageId: item.imageId }
-			: { kind: 'text', text: item?.text ?? '', imageId: null };
-	const emptyPair = (): Pair => ({ left: side(), right: side() });
+	/** laufende Bild-Uploads (Speichern erst danach) */
+	let uploads = $state(0);
 
 	$effect(() => {
 		if (!open) return;
@@ -85,12 +82,27 @@
 			pairs =
 				d?.type === 'match'
 					? d.pairs.map((p) => ({ left: side(p.left), right: side(p.right) }))
-					: [emptyPair(), emptyPair()];
+					: [0, 1].map(() => ({ left: side(), right: side() }));
+			multiple = d?.type === 'choice' && d.multiple;
+			options =
+				d?.type === 'choice'
+					? d.options.map((o) => ({ item: side(o.item), correct: o.correct }))
+					: [0, 1].map(() => ({ item: side(), correct: false }));
+			statements =
+				d?.type === 'truefalse'
+					? d.statements.map((st) => ({ ...st }))
+					: [{ text: '', true: true }];
+			items = d?.type === 'order' ? d.items.map(side) : [side(), side()];
+			categories =
+				d?.type === 'categorize'
+					? d.categories.map((c) => ({ name: c.name, items: c.items.map(side) }))
+					: [0, 1].map(() => ({ name: '', items: [side()] }));
 			error = '';
 		});
 	});
 
 	const cloze = $derived(parseCloze(clozeText));
+	const promptLabel = $derived(kind === 'info' ? 'Inhalt' : 'Aufgabentext');
 
 	async function upload(file: File): Promise<string> {
 		if (!(IMAGE_CONTENT_TYPES as readonly string[]).includes(file.type))
@@ -99,6 +111,7 @@
 			throw new Error(`Bild zu groß (höchstens ${MAX_IMAGE_BYTES / 1024 / 1024} MB)`);
 		const body = new FormData();
 		body.append('file', file, file.name);
+		uploads++;
 		try {
 			const img = await apiFetch<{ id: string; src: string }>(`${BASE}/paths/${pathId}/images`, {
 				method: 'POST',
@@ -107,6 +120,8 @@
 			return img.id;
 		} catch (e) {
 			throw new Error(errorText(e, 'Bild konnte nicht hochgeladen werden'), { cause: e });
+		} finally {
+			uploads--;
 		}
 	}
 
@@ -114,34 +129,6 @@
 		const id = await upload(file);
 		return { id, src: imageUrl(id), alt: '' };
 	}
-
-	function pickImage(s: Side) {
-		uploading = s;
-		fileInput?.click();
-	}
-
-	async function onFile(e: Event) {
-		const input = e.currentTarget as HTMLInputElement;
-		const file = input.files?.[0];
-		input.value = '';
-		const target = uploading;
-		if (!file || !target) {
-			uploading = null;
-			return;
-		}
-		try {
-			target.imageId = await upload(file);
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Hochladen fehlgeschlagen');
-		} finally {
-			uploading = null;
-		}
-	}
-
-	const toItem = (s: Side) =>
-		s.kind === 'image'
-			? { kind: 'image', imageId: s.imageId ?? '' }
-			: { kind: 'text', text: s.text };
 
 	/** Formular → Eingabe für `taskInput`; Klartext-Fehler für Felder, die Zod nur englisch/technisch meldet */
 	function build(): { input?: unknown; problem?: string } {
@@ -158,7 +145,7 @@
 				return { input: { type: kind, promptHtml, value: v, tolerance: tol, unit } };
 			}
 			case 'match':
-				if (pairs.some((p) => [p.left, p.right].some((s) => s.kind === 'image' && !s.imageId)))
+				if (missingImage(pairs.flatMap((p) => [p.left, p.right])))
 					return { problem: 'Bei einem Paar fehlt noch ein Bild' };
 				return {
 					input: {
@@ -167,6 +154,34 @@
 						pairs: pairs.map((p) => ({ left: toItem(p.left), right: toItem(p.right) }))
 					}
 				};
+			case 'choice':
+				if (missingImage(options.map((o) => o.item)))
+					return { problem: 'Bei einer Antwort fehlt noch ein Bild' };
+				return {
+					input: {
+						type: kind,
+						promptHtml,
+						multiple,
+						options: options.map((o) => ({ item: toItem(o.item), correct: o.correct }))
+					}
+				};
+			case 'truefalse':
+				return { input: { type: kind, promptHtml, statements } };
+			case 'order':
+				if (missingImage(items)) return { problem: 'Bei einem Element fehlt noch ein Bild' };
+				return { input: { type: kind, promptHtml, items: items.map(toItem) } };
+			case 'categorize':
+				if (missingImage(categories.flatMap((c) => c.items)))
+					return { problem: 'Bei einem Element fehlt noch ein Bild' };
+				return {
+					input: {
+						type: kind,
+						promptHtml,
+						categories: categories.map((c) => ({ name: c.name, items: c.items.map(toItem) }))
+					}
+				};
+			case 'info':
+				return { input: { type: kind, promptHtml } };
 		}
 	}
 
@@ -197,51 +212,6 @@
 	}
 </script>
 
-{#snippet sideEditor(s: Side, label: string, id: string)}
-	<fieldset class="min-w-0 flex-1 space-y-2">
-		<legend class="text-xs font-medium text-muted-foreground">{label}</legend>
-		<div class="flex gap-1" role="group" aria-label={`${label}: Art`}>
-			<Button
-				type="button"
-				size="sm"
-				variant={s.kind === 'text' ? 'secondary' : 'ghost'}
-				aria-pressed={s.kind === 'text'}
-				onclick={() => (s.kind = 'text')}>Text</Button
-			>
-			<Button
-				type="button"
-				size="sm"
-				variant={s.kind === 'image' ? 'secondary' : 'ghost'}
-				aria-pressed={s.kind === 'image'}
-				onclick={() => (s.kind = 'image')}>Bild</Button
-			>
-		</div>
-		{#if s.kind === 'text'}
-			<Input {id} bind:value={s.text} maxlength={MAX_ANSWER} aria-label={label} />
-		{:else}
-			<div class="flex items-center gap-2">
-				{#if s.imageId}
-					<img
-						src={imageUrl(s.imageId, 'thumb')}
-						alt={label}
-						class="size-16 rounded-md border object-cover"
-					/>
-				{/if}
-				<Button
-					type="button"
-					size="sm"
-					variant="outline"
-					disabled={!!uploading}
-					onclick={() => pickImage(s)}
-				>
-					<ImagePlus />
-					{uploading === s ? BUSY_UPLOAD : s.imageId ? 'Ersetzen' : 'Bild hochladen'}
-				</Button>
-			</div>
-		{/if}
-	</fieldset>
-{/snippet}
-
 <Dialog.Root bind:open>
 	<Dialog.Content class="max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
 		<Dialog.Header>
@@ -250,17 +220,19 @@
 				{task ? 'bearbeiten' : 'hinzufügen'}
 			</Dialog.Title>
 			<Dialog.Description>
-				Die Antworten werden automatisch geprüft.
+				{kind === 'info'
+					? 'Text und Bilder ohne Frage – gilt nach „Weiter“ als erledigt.'
+					: 'Die Antworten werden automatisch geprüft.'}
 				{#if task}Beim Speichern werden bisherige Antworten der Lernenden auf diese Aufgabe
 					gelöscht.{/if}
 			</Dialog.Description>
 		</Dialog.Header>
 		<form class="space-y-5" onsubmit={submit} novalidate>
 			<div class="space-y-1.5">
-				<Label for="task-prompt">Aufgabentext</Label>
+				<Label for="task-prompt">{promptLabel}</Label>
 				<RichTextEditor
 					id="task-prompt"
-					label="Aufgabentext"
+					label={promptLabel}
 					bind:value={promptHtml}
 					minHeight="8rem"
 					uploadImage={uploadForEditor}
@@ -343,46 +315,20 @@
 						<Input id="task-unit" bind:value={unit} maxlength={20} />
 					</FormField>
 				</div>
-			{:else}
-				<fieldset class="space-y-3">
-					<legend class="text-sm font-medium">Paare *</legend>
-					<p class="text-xs text-muted-foreground">
-						{MIN_PAIRS} bis {MAX_PAIRS} Paare. Die rechte Seite wird für die Lernenden gemischt.
-					</p>
-					<ol class="space-y-3">
-						{#each pairs as pair, i (pair)}
-							<li class="flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-start">
-								{@render sideEditor(pair.left, `Paar ${i + 1} links`, `pair-${i}-left`)}
-								{@render sideEditor(pair.right, `Paar ${i + 1} rechts`, `pair-${i}-right`)}
-								<Button
-									type="button"
-									variant="ghost"
-									size="icon"
-									class="self-end sm:self-start"
-									aria-label={`Paar ${i + 1} entfernen`}
-									disabled={pairs.length <= MIN_PAIRS}
-									onclick={() => pairs.splice(i, 1)}><Trash2 /></Button
-								>
-							</li>
-						{/each}
-					</ol>
-					<Button
-						type="button"
-						variant="outline"
-						size="sm"
-						disabled={pairs.length >= MAX_PAIRS}
-						onclick={() => pairs.push(emptyPair())}><Plus /> Paar hinzufügen</Button
-					>
-					<input
-						bind:this={fileInput}
-						type="file"
-						class="sr-only"
-						tabindex="-1"
-						aria-hidden="true"
-						accept={IMAGE_CONTENT_TYPES.join(',')}
-						onchange={onFile}
-					/>
-				</fieldset>
+				<p class="text-xs text-muted-foreground">
+					Mit Toleranz wird daraus eine Schätzfrage: Alles im Bereich Ergebnis ± Toleranz zählt als
+					richtig.
+				</p>
+			{:else if kind === 'match'}
+				<MatchEditor bind:pairs {upload} />
+			{:else if kind === 'choice'}
+				<ChoiceEditor bind:multiple bind:options {upload} />
+			{:else if kind === 'truefalse'}
+				<TrueFalseEditor bind:statements />
+			{:else if kind === 'order'}
+				<OrderEditor bind:items {upload} />
+			{:else if kind === 'categorize'}
+				<CategorizeEditor bind:categories {upload} />
 			{/if}
 
 			{#if error}
@@ -390,7 +336,7 @@
 			{/if}
 			<Dialog.Footer>
 				<Button type="button" variant="outline" onclick={() => (open = false)}>Abbrechen</Button>
-				<Button type="submit" disabled={busy || !!uploading}
+				<Button type="submit" disabled={busy || uploads > 0}
 					>{busy ? BUSY_SAVE : 'Speichern'}</Button
 				>
 			</Dialog.Footer>

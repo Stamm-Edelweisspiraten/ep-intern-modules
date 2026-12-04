@@ -4,6 +4,7 @@
 	import ArrowDown from '@lucide/svelte/icons/arrow-down';
 	import ArrowUp from '@lucide/svelte/icons/arrow-up';
 	import ChartColumn from '@lucide/svelte/icons/chart-column';
+	import Eye from '@lucide/svelte/icons/eye';
 	import Folder from '@lucide/svelte/icons/folder';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import Plus from '@lucide/svelte/icons/plus';
@@ -315,6 +316,12 @@
 													size="icon-sm"
 													href={`${BASE}/manage/paths/${p.id}/progress`}
 													aria-label={`Fortschritt von „${p.title}“`}><ChartColumn /></Button
+												>
+												<Button
+													variant="ghost"
+													size="icon-sm"
+													href={`${BASE}/manage/paths/${p.id}/preview`}
+													aria-label={`Vorschau von „${p.title}“`}><Eye /></Button
 												>
 												<Button
 													variant="ghost"

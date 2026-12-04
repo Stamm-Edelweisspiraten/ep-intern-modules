@@ -1,6 +1,6 @@
 /**
  * Modul `learning`: Verwaltung je geleiteter Gruppe (fremde Gruppe → 404), Lernende (verknüpfte Mitglieder) sehen nur
- * veröffentlichte Pfade ohne Lösung, Prüfung aller vier Aufgabentypen, Fortschritt, Bilder, Validierung, Reset-Daten.
+ * veröffentlichte Pfade ohne Lösung, Prüfung aller Aufgabentypen, Vorschau der Leitung, Fortschritt, Bilder, Validierung.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
@@ -21,6 +21,7 @@ import { core } from '$testing';
 import membersModule from '$modules/members/module';
 import learningModule from '$modules/learning/module';
 import type {
+	AnswerInput,
 	AnswerResult,
 	GroupRef,
 	LearnOverview,
@@ -29,6 +30,7 @@ import type {
 	ManageTask,
 	PathProgress,
 	PathSummary,
+	PreviewPath,
 	Unit
 } from '$modules/learning/schemas';
 import type { RequestContext } from '$lib/sdk/types';
@@ -516,5 +518,216 @@ describe('Lernen', () => {
 		await disableModule(admin, 'learning');
 		expect((await call('learner', 'GET', '/learn')).status).toBe(404);
 		await enableModule(admin, 'learning');
+	});
+});
+
+describe('Neue Aufgabentypen und Vorschau', () => {
+	let typed: PathSummary;
+	let foreignPath: PathSummary;
+	const t: Record<string, ManageTask> = {};
+	let preview: PreviewPath;
+
+	const answerCount = async () => {
+		const r = await core.database
+			.forModule('learning')
+			.transaction((tx) => tx.execute(sql`SELECT count(*)::int AS n FROM answers`));
+		return JSON.stringify(r);
+	};
+
+	/** falsche Antwort zur richtigen (info: anderer Typ) */
+	const wrongOf = (s: AnswerInput): AnswerInput => {
+		switch (s.type) {
+			case 'choice':
+				return { type: 'choice', selected: [] };
+			case 'truefalse':
+				return {
+					type: 'truefalse',
+					values: Object.fromEntries(Object.entries(s.values).map(([k, v]) => [k, !v]))
+				};
+			case 'order':
+				return { type: 'order', order: [...s.order].reverse() };
+			case 'categorize': {
+				const first = Object.values(s.assign)[0]!;
+				return {
+					type: 'categorize',
+					assign: Object.fromEntries(Object.keys(s.assign).map((k) => [k, first]))
+				};
+			}
+			default:
+				return { type: 'text', text: 'falsch' };
+		}
+	};
+
+	it('legt info, choice, truefalse, order, categorize an; fremdes Bild → 422', async () => {
+		typed = ok<PathSummary>(
+			await call('leader', 'POST', `/units/${unitA.id}/paths`, { title: 'Typen' }),
+			201
+		);
+		const img = ok(await upload('leader', typed.id), 201).id;
+		const post = (body: unknown) =>
+			call<ManageTask>('leader', 'POST', `/paths/${typed.id}/tasks`, body);
+		const text = (x: string) => ({ kind: 'text', text: x });
+		t.info = ok(await post({ type: 'info', promptHtml: '<p>Lies das</p>' }), 201);
+		t.choice = ok(
+			await post({
+				type: 'choice',
+				options: [
+					{ item: { kind: 'image', imageId: img }, correct: true },
+					{ item: text('Falschknoten'), correct: false }
+				]
+			}),
+			201
+		);
+		t.truefalse = ok(
+			await post({
+				type: 'truefalse',
+				statements: [
+					{ text: 'Der Mond ist ein Stern', true: false },
+					{ text: 'Wasser ist nass', true: true }
+				]
+			}),
+			201
+		);
+		t.order = ok(
+			await post({ type: 'order', items: [text('Eins'), text('Zwei'), text('Drei')] }),
+			201
+		);
+		t.categorize = ok(
+			await post({
+				type: 'categorize',
+				categories: [
+					{ name: 'Obst', items: [text('Apfel'), text('Birne')] },
+					{ name: 'Gemüse', items: [text('Lauch')] }
+				]
+			}),
+			201
+		);
+		expect(t.choice.data).toMatchObject({ type: 'choice', multiple: false });
+
+		fail(
+			await post({
+				type: 'choice',
+				options: [
+					{ item: { kind: 'image', imageId: crypto.randomUUID() }, correct: true },
+					{ item: text('b'), correct: false }
+				]
+			}),
+			422,
+			'validation_failed'
+		);
+		// Einfachauswahl mit zwei richtigen
+		fail(
+			await post({
+				type: 'choice',
+				options: [
+					{ item: text('a'), correct: true },
+					{ item: text('b'), correct: true }
+				]
+			}),
+			422,
+			'validation_failed'
+		);
+		const full = ok<ManagePath>(await call('leader', 'GET', `/paths/${typed.id}`));
+		expect(full.tasks.map((x) => x.data.type)).toEqual([
+			'info',
+			'choice',
+			'truefalse',
+			'order',
+			'categorize'
+		]);
+	});
+
+	it('Vorschau: Entwurf mit Lösung, prüft ohne zu speichern; fremd 404, ohne Recht 403', async () => {
+		preview = ok<PreviewPath>(await call('leader', 'GET', `/paths/${typed.id}/preview`));
+		expect(preview).toMatchObject({
+			id: typed.id,
+			published: false,
+			unitTitle: 'Knotenkunde',
+			member: { id: '', name: 'Vorschau' }
+		});
+		expect(preview.tasks.map((x) => x.content.type)).toEqual([
+			'info',
+			'choice',
+			'truefalse',
+			'order',
+			'categorize'
+		]);
+		for (const x of preview.tasks) {
+			expect(x.answer).toBeNull();
+			expect(x.solution.type).toBe(x.content.type);
+		}
+
+		const before = await answerCount();
+		for (const x of preview.tasks) {
+			const right = ok<AnswerResult>(
+				await call('leader', 'POST', `/preview/tasks/${x.id}/answer`, { answer: x.solution }),
+				201
+			);
+			expect(right).toMatchObject({ correct: true, tries: 1 });
+			const wrong = ok<AnswerResult>(
+				await call('leader', 'POST', `/preview/tasks/${x.id}/answer`, {
+					answer: wrongOf(x.solution)
+				}),
+				201
+			);
+			expect(wrong).toMatchObject({ correct: false, tries: 1 });
+		}
+		expect(await answerCount()).toBe(before);
+
+		foreignPath = ok<PathSummary>(
+			await call('admin', 'POST', `/units/${unitB.id}/paths`, { title: 'Wolfsvorschau' }),
+			201
+		);
+		const foreignTask = ok<ManageTask>(
+			await call('admin', 'POST', `/paths/${foreignPath.id}/tasks`, { type: 'info' }),
+			201
+		);
+		fail(await call('leader', 'GET', `/paths/${foreignPath.id}/preview`), 404, 'not_found');
+		fail(
+			await call('leader', 'POST', `/preview/tasks/${foreignTask.id}/answer`, {
+				answer: { type: 'info' }
+			}),
+			404,
+			'not_found'
+		);
+		fail(await call('learner', 'GET', `/paths/${typed.id}/preview`), 403, 'forbidden');
+		fail(
+			await call('learner', 'POST', `/preview/tasks/${t.info!.id}/answer`, {
+				answer: { type: 'info' }
+			}),
+			403,
+			'forbidden'
+		);
+	});
+
+	it('Lernende: keine Lösung im Pfad, richtige/falsche Antworten, Info zählt als erledigt', async () => {
+		ok(await call('leader', 'PUT', `/paths/${typed.id}`, { title: 'Typen', published: true }));
+		const res = await call<LearnPath>('learner', 'GET', `/learn/paths/${typed.id}?member=${anna}`);
+		const lp = ok(res);
+		expect(lp.tasks.map((x) => x.content)).toEqual(preview.tasks.map((x) => x.content));
+		const json = JSON.stringify(res.body);
+		for (const secret of ['"correct"', '"true"', '"key"', 'solution']) {
+			expect(json).not.toContain(secret);
+		}
+
+		const answer = (taskId: string, a: AnswerInput) =>
+			call<AnswerResult>('learner', 'POST', `/learn/tasks/${taskId}/answer`, {
+				memberId: anna,
+				answer: a
+			});
+		for (const x of preview.tasks) {
+			if (x.solution.type !== 'info') {
+				expect(ok(await answer(x.id, wrongOf(x.solution)), 201).correct).toBe(false);
+			}
+			expect(ok(await answer(x.id, x.solution), 201).correct).toBe(true);
+		}
+		const p = ok<PathProgress>(await call('leader', 'GET', `/paths/${typed.id}/progress`));
+		const anna_ = p.members.find((m) => m.name === 'Anna Albrecht')!;
+		expect(Object.values(anna_.results).every((r) => r.correct)).toBe(true);
+		expect(anna_.results[t.info!.id]).toEqual({ correct: true, tries: 1 });
+		expect(anna_.results[t.order!.id]).toEqual({ correct: true, tries: 2 });
+		const o = ok<LearnOverview>(await call('learner', 'GET', '/learn'));
+		const lpSummary = o.members[0]!.groups.flatMap((g) => g.units.flatMap((u) => u.paths));
+		expect(lpSummary.find((x) => x.id === typed.id)).toMatchObject({ taskCount: 5, doneCount: 5 });
 	});
 });
