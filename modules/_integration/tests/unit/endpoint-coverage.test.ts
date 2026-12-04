@@ -20,6 +20,7 @@ import actionsModule from '$modules/actions/module';
 import eventsModule from '$modules/events/module';
 import filesModule from '$modules/files/module';
 import galleriesModule from '$modules/galleries/module';
+import learningModule from '$modules/learning/module';
 import membersModule from '$modules/members/module';
 import messagesModule from '$modules/messages/module';
 import notesModule from '$modules/notes/module';
@@ -35,6 +36,7 @@ const MODULES: ModuleDefinition[] = [
 	eventsModule,
 	filesModule,
 	galleriesModule,
+	learningModule,
 	membersModule,
 	messagesModule,
 	notesModule,
@@ -65,6 +67,7 @@ const UNTESTED: Record<string, Record<string, string>> = {
 	events: {},
 	files: {},
 	galleries: {},
+	learning: {},
 	members: {
 		'GET /led/members/sheet-columns': LEGACY,
 		'GET /led/members/ids': LEGACY,

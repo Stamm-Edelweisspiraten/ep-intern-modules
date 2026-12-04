@@ -16,6 +16,10 @@
 			"path": "galleries"
 		},
 		{
+			"id": "learning",
+			"path": "learning"
+		},
+		{
 			"id": "material",
 			"path": "material"
 		},
