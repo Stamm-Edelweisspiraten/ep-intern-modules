@@ -347,6 +347,8 @@ export interface Participant {
 	notes: string | null;
 	/** `true`, wenn Ernährung/Allergien/Sonstiges mangels Sonderrecht ausgeblendet sind */
 	healthHidden?: boolean;
+	/** Antworten auf Zusatzfelder der Anmeldung (nur in der Liste; ohne Sonderrecht ohne Gesundheitsbezug) */
+	answers?: { key: string; label: string; value: string }[];
 	source: 'manual' | 'link';
 	createdAt: string;
 	updatedAt: string;

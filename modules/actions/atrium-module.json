@@ -2,7 +2,7 @@
 	"schema": 1,
 	"id": "actions",
 	"name": "Aktionen",
-	"version": "1.10.0",
+	"version": "1.11.0",
 	"core": ">=2.0.0-0 <3.0.0",
 	"dependencies": {
 		"members": {

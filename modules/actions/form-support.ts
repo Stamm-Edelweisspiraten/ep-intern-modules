@@ -5,7 +5,8 @@
 
 import { formatEuro } from '$lib/components/layout/money';
 import { fieldHasValue } from '$lib/forms';
-import type { FieldDefinition, FormDefinition, FormValues } from '$lib/forms/types';
+import type { FieldDefinition, FormDefinition, FormValue, FormValues } from '$lib/forms/types';
+import { formatFieldValue } from '$lib/pdf-lists';
 import { type CsvColumn, csvFromRecords } from '$lib/sdk/csv';
 import { safeFileName } from '$lib/sdk/file-names';
 import { ageAt, DIET_LABELS, DIETS, type FormStatus, STANDARD_FORM_KEYS } from './schemas';
@@ -385,6 +386,35 @@ export function mapStandardAnswers(def: FormDefinition, values: FormValues): Map
 		email: text(values[K.email], 254)?.toLowerCase() ?? null,
 		answers
 	};
+}
+
+export interface AnswerEntry {
+	key: string;
+	label: string;
+	value: string;
+}
+
+/**
+ * Antworten auf Zusatzfelder lesbar (Beschriftung + formatierter Wert), Reihenfolge wie im Formular;
+ * Info/Abschnitt/Einwilligung und leere Antworten entfallen. `skipMemberFields`: `mf_*` auslassen
+ * (bei verknüpften Mitgliedern stehen die Werte schon in den Mitgliedsspalten).
+ */
+export function answerEntries(
+	answers: Record<string, unknown>,
+	fields: readonly FieldDefinition[],
+	skipMemberFields = false
+): AnswerEntry[] {
+	const order = new Map(fields.map((f, i) => [f.key, i]));
+	const out: AnswerEntry[] = [];
+	for (const [key, raw] of Object.entries(answers)) {
+		if (skipMemberFields && key.startsWith('mf_')) continue;
+		const field = fields.find((f) => f.key === key);
+		if (field && (field.type === 'info' || field.type === 'section' || field.type === 'consent'))
+			continue;
+		const value = formatFieldValue(field, raw as FormValue);
+		if (value) out.push({ key, label: field?.label ?? key, value });
+	}
+	return out.sort((a, b) => (order.get(a.key) ?? Infinity) - (order.get(b.key) ?? Infinity));
 }
 
 /** Geburtsdatum plausibel (nicht in der Zukunft, höchstens 120 Jahre)? */

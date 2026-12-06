@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
+	import Columns3Cog from '@lucide/svelte/icons/columns-3-cog';
 	import Download from '@lucide/svelte/icons/download';
 	import FileDown from '@lucide/svelte/icons/file-down';
 	import Mail from '@lucide/svelte/icons/mail';
@@ -259,6 +260,16 @@
 	function truncate(s: string, n = 60) {
 		return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 	}
+
+	// --- Zusatzfelder der Anmeldung (je Feld eine Spalte, einblendbar) ------------
+
+	let showAnswers = $state(false);
+	const answerColumns = $derived.by(() => {
+		const cols = new Map<string, string>();
+		for (const p of participants) for (const a of p.answers ?? []) cols.set(a.key, a.label);
+		return [...cols].map(([key, label]) => ({ key, label }));
+	});
+	const answerOf = (p: Participant, key: string) => p.answers?.find((a) => a.key === key)?.value;
 </script>
 
 <div class={canEdit && selectedVisible.length ? 'pb-20 sm:pb-0' : ''}>
@@ -297,6 +308,16 @@
 					<Button variant="outline" onclick={mailParticipants}>
 						<Mail />
 						{selected.length ? `Info-Mail an Auswahl (${selected.length})` : 'Info-Mail'}
+					</Button>
+				{/if}
+				{#if answerColumns.length}
+					<Button
+						variant="outline"
+						aria-pressed={showAnswers}
+						onclick={() => (showAnswers = !showAnswers)}
+					>
+						<Columns3Cog />
+						{showAnswers ? 'Zusatzfelder ausblenden' : 'Zusatzfelder anzeigen'}
 					</Button>
 				{/if}
 				{#if canExportSheets}
@@ -435,6 +456,11 @@
 					<Table.Head>Ernährung</Table.Head>
 					<Table.Head>Allergien / Hinweise</Table.Head>
 				{/if}
+				{#if showAnswers}
+					{#each answerColumns as c (c.key)}
+						<Table.Head>{c.label}</Table.Head>
+					{/each}
+				{/if}
 				{#if showPayments}
 					<Table.Head>Beitrag</Table.Head>
 				{/if}
@@ -470,6 +496,12 @@
 					<Table.Cell class="max-w-64" title={hint || undefined}>
 						{hint ? truncate(hint) : '–'}
 					</Table.Cell>
+				{/if}
+				{#if showAnswers}
+					{#each answerColumns as c (c.key)}
+						{@const v = answerOf(p, c.key)}
+						<Table.Cell class="max-w-64" title={v}>{v ? truncate(v) : '–'}</Table.Cell>
+					{/each}
 				{/if}
 				{#if showPayments}
 					<Table.Cell>

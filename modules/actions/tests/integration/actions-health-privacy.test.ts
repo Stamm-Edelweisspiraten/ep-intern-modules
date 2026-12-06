@@ -280,7 +280,11 @@ describe('Ohne Sonderrecht (Lese-Freigabe)', () => {
 		for (const p of list) {
 			expect(p).toMatchObject({ diet: null, allergies: null, notes: null, healthHidden: true });
 		}
-		expect(JSON.stringify(list)).not.toMatch(/Erdnüsse|Laktose|Asthma/);
+		expect(JSON.stringify(list)).not.toMatch(/Erdnüsse|Laktose|Asthma|Insulin|Tetanus/);
+		// Zusatzfelder: nur die ohne Gesundheitsbezug, mit Beschriftung
+		expect(list.find((p) => p.name === 'Max Mustermann')!.answers).toEqual([
+			{ key: 'tshirt', label: 'T-Shirt-Größe', value: 'M' }
+		]);
 	});
 
 	it('CSV ohne Gesundheitsspalten', async () => {
@@ -347,6 +351,12 @@ describe('Mit Sonderrecht vollständig', () => {
 			diet: 'vegetarian',
 			allergies: 'Laktose'
 		});
+		// Zusatzfelder in Formular-Reihenfolge, inkl. Gesundheitsbezug
+		expect(list.find((p) => p.name === 'Max Mustermann')!.answers).toEqual([
+			{ key: 'mf_medikamente', label: 'Medikamente', value: 'Insulin' },
+			{ key: 'impf', label: 'Impfstatus (Tetanus)', value: 'Tetanus 2024' },
+			{ key: 'tshirt', label: 'T-Shirt-Größe', value: 'M' }
+		]);
 	});
 
 	it('CSV mit Gesundheitsspalten, Audit mit withHealth', async () => {
@@ -418,6 +428,27 @@ describe('Mit Sonderrecht vollständig', () => {
 		expect(res.status).toBe(200);
 		expect(html).toContain('Erdnüsse');
 		expect(html).toContain('Insulin');
+	});
+
+	it('PDF: Zusatzfelder als eigene, wählbare Spalten', async () => {
+		const cat = await data<{
+			columns: { key: string; label: string; group: string; sensitive?: boolean }[];
+			presets: { id: string; keys: string[] }[];
+		}>(await as('healthReader', `/actions/${actionId}/participants/pdf-columns`));
+		const tshirt = cat.columns.find((c) => c.key === 'a.tshirt')!;
+		expect(tshirt).toMatchObject({ label: 'T-Shirt-Größe', group: 'health' });
+		expect(tshirt.sensitive).toBeUndefined();
+		expect(cat.columns.find((c) => c.key === 'a.impf')!.sensitive).toBe(true);
+		expect(cat.presets.find((p) => p.id === 'fahrt')!.keys).toContain('a.tshirt');
+
+		html = '';
+		const res = await as('healthReader', `/actions/${actionId}/participants.pdf`, {
+			method: 'POST',
+			json: { selection: { columns: ['name', 'a.tshirt'], hideEmpty: true } }
+		});
+		expect(res.status).toBe(200);
+		expect(html).toContain('T-Shirt-Größe');
+		expect(html).not.toContain('Tetanus 2024');
 	});
 });
 

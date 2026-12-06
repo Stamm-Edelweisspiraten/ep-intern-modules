@@ -6,14 +6,13 @@
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { formatEuro } from '$lib/components/layout/money';
-import type { FieldDefinition, FormValue } from '$lib/forms';
+import type { FieldDefinition } from '$lib/forms';
 import {
 	ageOn,
 	buildPresets,
 	composeListBlocks,
 	fieldColumnKey,
 	formatDateDe,
-	formatFieldValue,
 	type ListCatalog,
 	type ListColumn,
 	type ListRow,
@@ -33,15 +32,16 @@ import {
 } from '$lib/sdk/server';
 import type { MemberSheetData, MembersService } from '$modules/members/contract';
 import { requireAccess } from './access';
-import { safeFilename } from './form-support';
-import { canSeeHealth, readHealth } from './health';
+import { answerEntries, safeFilename } from './form-support';
+import { canSeeHealth, isHealthAnswerKey, readHealth } from './health';
 import {
 	DIET_LABELS,
 	type Diet,
 	idParams,
 	MODULE_ID,
 	PARTICIPANT_ROLE_LABELS,
-	type ParticipantRole
+	type ParticipantRole,
+	STANDARD_FORM_KEYS
 } from './schemas';
 
 const TAGS = ['Modul: actions'];
@@ -64,35 +64,40 @@ export const ACTION_LIST_COLUMNS: ListColumn[] = [
 	{ key: 'notes', label: 'Hinweise', group: 'action', weight: 3, sensitive: true }
 ];
 
-/** Mitglieder-Katalog + Aktionsspalten (Rolle direkt hinter dem Namen); „Fahrt“/„Gesundheit“ zeigen zusätzlich die Hinweise */
-export function buildActionCatalog(member: ListCatalog): ListCatalog {
+/** Spaltenschlüssel eines Zusatzfelds aus dem Anmeldeformular */
+export const answerColumnKey = (fieldKey: string): string => `a.${fieldKey}`;
+
+/** Standardfelder (eigene Spalten) und reine Anzeige-Felder bekommen keine Antwortspalte */
+const STANDARD_KEYS = new Set<string>(Object.values(STANDARD_FORM_KEYS));
+const answerFields = (fields: readonly FieldDefinition[]): FieldDefinition[] =>
+	fields.filter(
+		(f) =>
+			!STANDARD_KEYS.has(f.key) && f.type !== 'info' && f.type !== 'section' && f.type !== 'consent'
+	);
+
+/**
+ * Mitglieder-Katalog + Aktionsspalten (Rolle direkt hinter dem Namen) + je Zusatzfeld des
+ * Anmeldeformulars eine Spalte; „Fahrt“/„Gesundheit“ zeigen zusätzlich Hinweise und Zusatzfelder.
+ */
+export function buildActionCatalog(
+	member: ListCatalog,
+	fields: readonly FieldDefinition[] = []
+): ListCatalog {
 	const [role, ...rest] = ACTION_LIST_COLUMNS;
 	const columns = [...member.columns];
 	const at = columns.findIndex((c) => c.key === 'name') + 1;
 	columns.splice(at, 0, role!);
 	columns.push(...rest);
-	return {
-		columns,
-		presets: buildPresets(columns, { fahrt: ['notes'], gesundheit: ['notes'] })
-	};
-}
-
-/** Antworten des Anmeldeformulars mit Beschriftung (Felder ohne Antwort, Info und Einwilligungen entfallen) */
-function answerNotes(
-	answers: Record<string, unknown>,
-	fields: FieldDefinition[],
-	skipMemberFields: boolean
-): string[] {
-	const out: string[] = [];
-	for (const [key, raw] of Object.entries(answers)) {
-		if (skipMemberFields && key.startsWith('mf_')) continue;
-		const field = fields.find((f) => f.key === key);
-		if (field && (field.type === 'info' || field.type === 'section' || field.type === 'consent'))
-			continue;
-		const value = formatFieldValue(field, raw as FormValue);
-		if (value) out.push(`${field?.label ?? key}: ${value}`);
-	}
-	return out;
+	const answers: ListColumn[] = answerFields(fields).map((f) => ({
+		key: answerColumnKey(f.key),
+		label: f.label || f.key,
+		group: 'health',
+		weight: 1.5,
+		...(isHealthAnswerKey(f.key, fields) ? { sensitive: true } : {})
+	}));
+	columns.push(...answers);
+	const extra = ['notes', ...answers.map((c) => c.key)];
+	return { columns, presets: buildPresets(columns, { fahrt: extra, gesundheit: extra }) };
 }
 
 /** Werte zusammenführen: leere entfallen, gleiche nur einmal, getrennt durch Zeilenumbruch */
@@ -152,14 +157,14 @@ async function loadAction(ctx: RequestContext, id: string): Promise<Loaded> {
 }
 
 /** Katalog (Mitglieder-Spalten + Aktionsspalten); Core-Dienst außerhalb der Transaktion */
-async function loadCatalog(): Promise<{
+async function loadCatalog(fields: readonly FieldDefinition[]): Promise<{
 	catalog: ListCatalog;
 	defs: Awaited<ReturnType<MembersService['listFieldDefinitions']>>;
 	svc: MembersService;
 }> {
 	const svc = await loadMembersService();
 	const defs = await svc.listFieldDefinitions();
-	return { catalog: buildActionCatalog(svc.sheetCatalog(defs)), defs, svc };
+	return { catalog: buildActionCatalog(svc.sheetCatalog(defs), fields), defs, svc };
 }
 
 function rowOf(
@@ -196,9 +201,11 @@ function rowOf(
 		role: PARTICIPANT_ROLE_LABELS[role] ?? String(p.role),
 		fee: fee == null ? '' : euro(fee),
 		juleica: p.juleica ? 'ja' : '',
-		notes: merge(
-			text(p.notes),
-			...answerNotes(parseJson<Record<string, unknown>>(p.answers, {}), a.formFields, !!member)
+		notes: text(p.notes),
+		...Object.fromEntries(
+			answerEntries(parseJson<Record<string, unknown>>(p.answers, {}), a.formFields, !!member).map(
+				(e) => [answerColumnKey(e.key), e.value]
+			)
 		)
 	};
 }
@@ -210,7 +217,7 @@ async function buildParticipantsPdf(
 ): Promise<Response> {
 	const a = await loadAction(ctx, id);
 	const memberIds = [...new Set(a.participants.map((p) => text(p.member_id)).filter(Boolean))];
-	const { catalog, defs, svc } = await loadCatalog();
+	const { catalog, defs, svc } = await loadCatalog(a.formFields);
 	const sheets = new Map<string, MemberSheetData>(
 		memberIds.length ? (await svc.listMemberSheets(memberIds)).map((m) => [m.id, m]) : []
 	);
@@ -287,11 +294,19 @@ export const participantSheetEndpoints: ApiEndpoint[] = [
 		params: idParams,
 		handler: async ({ ctx, params }) => {
 			const id = (params as { id: string }).id;
-			await moduleDb(MODULE_ID).transaction((tx) => requireAccess(tx, ctx, id, 'read'));
+			const definition = await moduleDb(MODULE_ID).transaction(async (tx) => {
+				await requireAccess(tx, ctx, id, 'read');
+				const [form] = await rowsOf(
+					tx,
+					sql`SELECT definition FROM action_forms WHERE action_id = ${id}`
+				);
+				return form?.definition;
+			});
 			if (!canSeeHealth(ctx)) {
 				throw errors.forbidden('Keine Berechtigung, Mitgliedsdaten zu exportieren');
 			}
-			return (await loadCatalog()).catalog;
+			const fields = parseJson<{ fields?: FieldDefinition[] }>(definition, {}).fields ?? [];
+			return (await loadCatalog(fields)).catalog;
 		}
 	}
 ] as ApiEndpoint[];

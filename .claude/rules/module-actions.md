@@ -6,7 +6,7 @@ paths: ["modules/actions/**", "tests/**/actions*", "tests/**/accounting*", "test
 
 Freizeiten/Veranstaltungen: Stammdaten, Freigabe, Teilnehmende, Kalkulation (+ Zuschuss), öffentlicher Anmeldelink,
 Abrechnung (Buchungen, Belege, Auslagen, Abschluss, PDF) und Rückzahlung des Überschusses. Schema `mod_actions`,
-Version 1.10.0, **hängt von `members` ab**. Alle Pfade unten relativ zu `/api/v1/modules/actions` (UI: `apiFetch('/modules/actions/…')`).
+Version 1.11.0, **hängt von `members` ab**. Alle Pfade unten relativ zu `/api/v1/modules/actions` (UI: `apiFetch('/modules/actions/…')`).
 Teilnehmende sind eigene Datensätze (Name, `group_label` als Freitext); bei Anmeldung mit Mitglied zusätzlich `member_id`/`user_id` (siehe „Anmeldung mit Mitglied“).
 
 ## Dateien (`modules/actions/`)
@@ -424,7 +424,7 @@ Unit: `action-archive`, `calculation`, `subsidy`, `accounting`, `accounting-repo
 - Katalog = Mitglieder-Katalog (`MembersService.sheetCatalog`, Zeilen `sheetRow`; seit 2026-11-01 nicht mehr aus `$lib/pdf-lists`) + Aktionsspalten `role` (direkt hinter `name`), `fee`, `juleica`, `notes` (sensibel); Voreinstellungen `fahrt`/`gesundheit` zeigen zusätzlich `notes`.
   Felddefinitionen über `core.modules.use('members')` (`listFieldDefinitions`), **nie** in der Modul-Transaktion.
 - Zeile: ohne Mitglied aus `action_participants` (Gruppe = `group_label`, Alter, E-Mail, `diet` → Ernährung, `allergies` → Allergien); mit `member_id` aus `listMemberSheets` (Notfall-Telefon, Zusatzfelder), Ernährung/Allergien/E-Mail aus beiden zusammengeführt.
-  `fee` = `fee_cents` bzw. `team_fee_cents` (Team), `notes` = Hinweise + Antworten des Anmeldeformulars (ohne `mf_*` bei Mitglied). Abschnitte „Teilnehmende“ und „Team“ (neue Seite).
+  `fee` = `fee_cents` bzw. `team_fee_cents` (Team), `notes` = Hinweise; je Zusatzfeld des Anmeldeformulars eine Spalte `a.<key>` (Gruppe `health`, `sensitive` per `isHealthAnswerKey`, in den Presets „Fahrt“/„Gesundheit“; ohne `mf_*` bei Mitglied). Die JSON-Liste liefert dieselben Antworten als `answers` (`answerEntries`, ohne Sonderrecht ohne Gesundheitsbezug); im Tab „Teilnehmende“ per „Zusatzfelder anzeigen“ als Spalten. Abschnitte „Teilnehmende“ und „Team“ (neue Seite).
 - Reihenfolge der Prüfung: Zugriff (`requireAccess read`, fremde Aktion 404) → `members.data.export` (403). POST-Body `{ selection? }` strikt (`listSelectionInput` aus `members/schemas.ts`), leere/zu lange Auswahl 422.
 
 ## Zwischenabrechnungen (Migrationen 0014/0016, Snapshot-Modell seit 2026-10-18)

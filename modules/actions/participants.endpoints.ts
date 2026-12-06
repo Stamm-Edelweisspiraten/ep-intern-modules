@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm';
+import type { FieldDefinition } from '$lib/forms';
 import {
 	type ApiEndpoint,
 	core,
@@ -12,6 +13,7 @@ import {
 import type { MembersService } from '$modules/members/contract';
 import type { ParticipantPayment, TreasuryService } from '$modules/treasury/contract';
 import { requireAccess } from './access';
+import { answerEntries } from './form-support';
 import { canSeeHealth, encryptHealthText, readHealthFor } from './health';
 import {
 	idParams,
@@ -29,7 +31,7 @@ import { effectiveSubsidyEligible } from './subsidy-eligibility';
 const TAGS = ['Modul: actions'];
 
 const COLUMNS = sql`id, action_id, contact_email, member_id, name, group_label, to_char(birth_date, 'YYYY-MM-DD') AS birth_date,
-	bremen_resident, role, juleica, subsidy_eligible, diet, allergies, notes, source, created_at, updated_at`;
+	bremen_resident, role, juleica, subsidy_eligible, diet, allergies, notes, answers, health_answers, source, created_at, updated_at`;
 
 /** Zahlstand aus der Kasse; `null`, wenn die Kasse nicht aktiv bzw. nicht erreichbar ist. */
 async function loadPayments(actionId: string): Promise<Map<string, ParticipantPayment> | null> {
@@ -44,13 +46,15 @@ async function loadPayments(actionId: string): Promise<Map<string, ParticipantPa
 }
 const str = (v: unknown): string | null => (v == null ? null : String(v));
 
+/** `fields` (Formularfelder) gesetzt → auch die Antworten auf Zusatzfelder (Liste) */
 function toParticipant(
 	r: Record<string, unknown>,
 	startsOn: string,
-	ctx: RequestContext
+	ctx: RequestContext,
+	fields?: FieldDefinition[]
 ): Participant {
 	// Gesundheitsdaten nur mit Sonderrecht (sonst `null` + `healthHidden`), gespeichert verschlüsselt
-	const health = readHealthFor(ctx, r);
+	const health = readHealthFor(ctx, r, fields);
 	const birthDate = str(r.birth_date);
 	const bremenResident = r.bremen_resident == null ? null : Boolean(r.bremen_resident);
 	const subsidyEligible = r.subsidy_eligible == null ? null : Boolean(r.subsidy_eligible);
@@ -82,6 +86,7 @@ function toParticipant(
 		allergies: health.allergies,
 		notes: health.notes,
 		...(health.hidden ? { healthHidden: true } : {}),
+		...(fields ? { answers: answerEntries(health.answers, fields) } : {}),
 		source: String(r.source) === 'link' ? 'link' : 'manual',
 		createdAt: toIso(r.created_at),
 		updatedAt: toIso(r.updated_at)
@@ -128,7 +133,16 @@ export const participantEndpoints: ApiEndpoint[] = [
 						ORDER BY created_at, name`
 				);
 				const startsOn = await startsOnOf(tx, id);
-				return rows.map((r) => toParticipant(r, startsOn, ctx));
+				const [form] = await rowsOf(
+					tx,
+					sql`SELECT definition FROM action_forms WHERE action_id = ${id}`
+				);
+				const def = form?.definition;
+				const parsed = (typeof def === 'string' ? JSON.parse(def) : def) as
+					| { fields?: FieldDefinition[] }
+					| undefined;
+				const fields = Array.isArray(parsed?.fields) ? parsed.fields : [];
+				return rows.map((r) => toParticipant(r, startsOn, ctx, fields));
 			});
 			// Kasse erst nach der Transaktion (PGlite: keine verschachtelten Modul-Transaktionen)
 			const payments = await loadPayments(id);
