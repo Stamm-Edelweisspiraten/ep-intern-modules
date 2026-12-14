@@ -233,6 +233,36 @@ export async function buildOrders(
 			}
 		}
 	}
+	// Gruppen der Mitglieder nur für die Verwaltung (Kämmerer*in); best effort wie der Zahlstand
+	const memberGroups = new Map<string, string[]>();
+	const memberIds = opts.manage
+		? [
+				...new Set(
+					list
+						.filter((d) => (d.order.recipient_kind ?? 'member') === 'member')
+						.map((d) => str(d.order.member_id))
+						.filter((v): v is string => !!v)
+				)
+			]
+		: [];
+	if (memberIds.length) {
+		try {
+			const members = await membersService();
+			const groups = await members.listGroups();
+			const wanted = new Set(memberIds);
+			for (let i = 0; i < groups.length; i += 50) {
+				const chunk = groups.slice(i, i + 50);
+				const byGroup = await members.listGroupMemberIds(chunk.map((g) => g.id));
+				for (const g of chunk) {
+					for (const id of byGroup[g.id] ?? []) {
+						if (wanted.has(id)) memberGroups.set(id, [...(memberGroups.get(id) ?? []), g.name]);
+					}
+				}
+			}
+		} catch (e) {
+			console.error('[orders] Gruppen der Mitglieder nicht lesbar:', e);
+		}
+	}
 	return list.map((d) => {
 		const o = d.order;
 		const items: OrderItem[] = d.items.map((r) => {
@@ -261,7 +291,10 @@ export async function buildOrders(
 			id: String(o.id),
 			number: String(o.number),
 			recipient: { kind, id: recipientId, name },
-			member: kind === 'member' ? { id: String(o.member_id), name } : null,
+			member:
+				kind === 'member'
+					? { id: String(o.member_id), name, groups: memberGroups.get(String(o.member_id)) ?? [] }
+					: null,
 			orderedBy: orderedBy ? { id: orderedBy, name: names.get(orderedBy) ?? 'Unbekannt' } : null,
 			note: str(o.note),
 			status: orderStatus(items, isoOrNull(o.cancelled_at)),

@@ -252,7 +252,7 @@ describe('Bestellen', () => {
 		);
 		order = res.order;
 		expect(order.number).toMatch(/^B-\d{4}-0001$/);
-		expect(order.member).toEqual({ id: kindId, name: 'Kira Muster' });
+		expect(order.member).toEqual({ id: kindId, name: 'Kira Muster', groups: [] });
 		expect(order.orderedBy?.id).toBe(userIds.eltern);
 		expect(order.status).toBe('open');
 		expect(order.totalCents).toBe(2 * 1200 + 1550);
@@ -487,7 +487,7 @@ describe('Einkauf beim Lieferanten', () => {
 		await fail(await post('/supplier-orders', 'eltern', {}), 403);
 	});
 
-	it('ändert Positionen, solange nichts eingegangen ist', async () => {
+	it('ändert Positionen vor dem Wareneingang', async () => {
 		so = await data<SupplierOrder>(
 			await O(`/supplier-orders/${so.id}`, 'lager', {
 				method: 'PATCH',
@@ -532,13 +532,51 @@ describe('Einkauf beim Lieferanten', () => {
 			inTransit: 2,
 			deficit: 0
 		});
+		// nach Wareneingang: Menge nicht unter eingegangen, Eingegangenes nicht entfernbar
 		await fail(
 			await O(`/supplier-orders/${so.id}`, 'lager', {
 				method: 'PATCH',
 				json: { items: [{ variantId: halstuch.variantIds[1], quantity: 1 }] }
 			}),
-			409
+			422
 		);
+		await fail(
+			await O(`/supplier-orders/${so.id}`, 'lager', {
+				method: 'PATCH',
+				json: { items: [{ variantId: halstuch.variantIds[0], quantity: 1 }] }
+			}),
+			422
+		);
+		// zu wenig erfasst: Menge erhöhen, Position und Eingang bleiben
+		so = await data<SupplierOrder>(
+			await O(`/supplier-orders/${so.id}`, 'lager', {
+				method: 'PATCH',
+				json: {
+					items: [
+						{ variantId: halstuch.variantIds[1], quantity: 6, unitCostCents: 800 },
+						{ variantId: halstuch.variantIds[0], quantity: 1 }
+					]
+				}
+			})
+		);
+		expect(so.items[0]).toMatchObject({ id: m!.id, quantity: 6, receivedQty: 2, openQty: 4 });
+		expect(
+			(await data<StockRow[]>(await O('/stock', 'lager'))).find(
+				(r) => r.variantId === halstuch.variantIds[1]
+			)
+		).toMatchObject({ stock: 2, inTransit: 4 });
+		so = await data<SupplierOrder>(
+			await O(`/supplier-orders/${so.id}`, 'lager', {
+				method: 'PATCH',
+				json: {
+					items: [
+						{ variantId: halstuch.variantIds[1], quantity: 4, unitCostCents: 800 },
+						{ variantId: halstuch.variantIds[0], quantity: 1 }
+					]
+				}
+			})
+		);
+		expect(so.items.map((i) => i.id)).toEqual([m!.id, s!.id]);
 		so = await data<SupplierOrder>(
 			await post(`/supplier-orders/${so.id}/receive`, 'lager', {
 				items: [

@@ -51,6 +51,8 @@
 		/** Anzeige, falls die Variante nicht (mehr) in der Artikelliste steht */
 		fallbackLabel: string;
 		fallbackUrl: string | null;
+		/** schon eingegangen: Artikel fest, Menge nicht darunter, nicht entfernbar */
+		receivedQty: number;
 	}
 
 	const isOrder = (v: SupplierSuggestion | SupplierOrder | null): v is SupplierOrder =>
@@ -67,10 +69,6 @@
 	let errors = $state<Record<string, string>>({});
 
 	const editing = $derived(isOrder(initial) ? initial : null);
-	/** Positionen nur änderbar, solange nichts eingegangen ist */
-	const itemsLocked = $derived(
-		!!editing && editing.items.some((i) => i.receivedQty > 0 || i.cancelledQty > 0)
-	);
 
 	const newRow = (p: Partial<Row> = {}): Row => ({
 		key: crypto.randomUUID(),
@@ -79,6 +77,7 @@
 		costCents: 0,
 		fallbackLabel: '',
 		fallbackUrl: null,
+		receivedQty: 0,
 		...p
 	});
 
@@ -103,7 +102,8 @@
 					variantId: i.variantId,
 					quantity: i.quantity,
 					costCents: i.unitCostCents ?? 0,
-					fallbackLabel: itemName(i.articleTitle, i.variantLabel)
+					fallbackLabel: itemName(i.articleTitle, i.variantLabel),
+					receivedQty: i.receivedQty
 				})
 			);
 		} else {
@@ -208,7 +208,7 @@
 		const parsed = supplierOrderInput.safeParse(payload);
 		if (!parsed.success) {
 			errors = issuesToErrors(parsed.error.issues);
-			if (!itemsLocked || !Object.keys(errors).every((k) => k.startsWith('items'))) return;
+			return;
 		}
 		errors = {};
 		busy = true;
@@ -216,15 +216,9 @@
 		try {
 			let saved: SupplierOrder;
 			if (editing) {
-				const body: Record<string, unknown> = {
-					supplier: payload.supplier,
-					orderedOn: payload.orderedOn,
-					note: payload.note
-				};
-				if (!itemsLocked) body.items = parsed.data?.items ?? payload.items;
 				saved = await apiFetch<SupplierOrder>(`${API}/supplier-orders/${editing.id}`, {
 					method: 'PATCH',
-					body: JSON.stringify(body)
+					body: JSON.stringify(parsed.data)
 				});
 				toast.success('Bestellung gespeichert');
 			} else {
@@ -281,9 +275,10 @@
 
 			<fieldset class="space-y-2">
 				<legend class="text-sm font-medium">Positionen *</legend>
-				{#if itemsLocked}
+				{#if rows.some((r) => r.receivedQty > 0)}
 					<p class="text-xs text-muted-foreground">
-						Es ist bereits Ware eingegangen – Positionen lassen sich nicht mehr ändern.
+						Bereits eingegangene Positionen bleiben; ihre Menge lässt sich ändern, aber nicht unter
+						die eingegangene Menge.
 					</p>
 				{/if}
 				{#if articlesError}
@@ -309,7 +304,7 @@
 										options={optionsFor(row)}
 										value={row.variantId}
 										placeholder={articles ? 'Artikel wählen …' : 'Lädt …'}
-										disabled={itemsLocked || busy}
+										disabled={row.receivedQty > 0 || busy}
 										invalid={!!errors[`items.${idx}.variantId`]}
 										onchange={(v) => updateRow(row.key, { variantId: v })}
 									/>
@@ -318,10 +313,10 @@
 									<span class="text-xs text-muted-foreground">Menge</span>
 									<NumberStepper
 										label={`Menge Position ${idx + 1}`}
-										min={1}
+										min={Math.max(1, row.receivedQty)}
 										max={MAX_QUANTITY}
 										value={row.quantity}
-										disabled={itemsLocked || busy}
+										disabled={busy}
 										onchange={(v) => updateRow(row.key, { quantity: v })}
 									/>
 								</div>
@@ -330,7 +325,7 @@
 									<MoneyInput
 										label={`Einkaufspreis je Stück Position ${idx + 1}`}
 										cents={row.costCents}
-										disabled={itemsLocked || busy}
+										disabled={busy}
 										onchange={(c) => updateRow(row.key, { costCents: c })}
 									/>
 								</div>
@@ -340,7 +335,7 @@
 									size="icon"
 									class="justify-self-end"
 									aria-label={`Position ${idx + 1} entfernen`}
-									disabled={itemsLocked || busy || rows.length <= 1}
+									disabled={row.receivedQty > 0 || busy || rows.length <= 1}
 									onclick={() => (rows = rows.filter((r) => r.key !== row.key))}
 								>
 									<Trash2 />
@@ -375,17 +370,15 @@
 				{#if errors.items && !Object.keys(errors).some((k) => k.startsWith('items.'))}
 					<p class="text-xs text-destructive" role="alert">{errors.items}</p>
 				{/if}
-				{#if !itemsLocked}
-					<Button
-						type="button"
-						size="sm"
-						variant="outline"
-						disabled={busy}
-						onclick={() => (rows = [...rows, newRow()])}
-					>
-						<Plus /> Position hinzufügen
-					</Button>
-				{/if}
+				<Button
+					type="button"
+					size="sm"
+					variant="outline"
+					disabled={busy}
+					onclick={() => (rows = [...rows, newRow()])}
+				>
+					<Plus /> Position hinzufügen
+				</Button>
 			</fieldset>
 
 			{#if hasAnyCost}

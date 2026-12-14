@@ -7,7 +7,7 @@ paths: ["modules/orders/**", "tests/**/orders*", "tests/integration/treasury-ord
 Stammesartikel (Halstuch, Liederbuch, Kluft …) bestellen: Benutzer*innen bestellen für ihre **verknüpften Mitglieder**, die Rechnung geht
 **sofort** über die Kasse raus. Die*der Kämmerer*in pflegt Artikel (Größen, Preise, Bilder, Notizen, Nachbestelllinks), gibt Ware aus
 (auch teilweise), sieht Lager und Fehlmengen, bestellt beim Lieferanten (Teillieferung) und gibt die Lieferantenrechnung als Auszahlung
-an die Kasse. Gruppenleitungen bestellen für ihre Gruppen, Materialwart*in/Kämmerer*in für den Stamm (beides ohne Rechnung). Schema `mod_orders`, Version 1.3.0, **hängt von `members` ab**, optional `treasury` (Rechnungen/Auszahlungen) und
+an die Kasse. Gruppenleitungen bestellen für ihre Gruppen, Materialwart*in/Kämmerer*in für den Stamm (beides ohne Rechnung). Schema `mod_orders`, Version 1.4.0, **hängt von `members` ab**, optional `treasury` (Rechnungen/Auszahlungen) und
 `offices` (Amts-Vorlage „Kämmerer*in“). Navigation „Bestellungen“ (Icon `shopping-basket`).
 
 ## Entscheidungen des Nutzers (2026-10-19, nicht ungefragt ändern)
@@ -81,7 +81,11 @@ bei `manage`. `manage` bestellt im Dialog „Bestellung anlegen“ auch für jed
   `DELETE FROM orders` (Positionen per CASCADE, `stock_movements.order_item_id` → `NULL`). Ausgegebene Ware bleibt ausgegeben, Bestand unverändert.
   Mit Rechnung und Kasse inaktiv oder Storno-Fehler → 409, Bestellung bleibt. Audit `orders.order.deleted` (Nummer, Zähler, `invoiceCancelled`),
   Benachrichtigung „gelöscht“ (Kopfdaten vorher gelesen, `snapshot`). `Order.canEdit`/`canDelete` spiegeln die Rechte.
-- **Lieferantenbestellung**: Positionen änderbar, solange nichts eingegangen ist (409); Wareneingang in Teilmengen erhöht den Bestand; „Rest stornieren“
+- **Gruppe im Tab „Bestellungen“** (2026-12-14, 1.4.0): bei Mitglieder-Bestellungen steht unter dem Namen die aktuelle Gruppe
+  (`Order.member.groups`, nur mit `manage` befüllt, sonst `[]`; aus `members.listGroups` + `listGroupMemberIds`, best effort).
+- **Lieferantenbestellung**: Positionen auch **nach Wareneingang** änderbar (2026-12-14, 1.4.0, `replaceItems`): bestehende Positionen
+  bleiben (ID, `received_qty`, Lagerbewegungen), Menge ≥ eingegangen (422), eingegangene nicht entfernbar (422), geänderte Menge setzt
+  `cancelled_qty = 0`; Mehrmenge gilt als „unterwegs“ und wird per Wareneingang gebucht. Abgeschlossene erst „Wieder öffnen“ (409). Wareneingang in Teilmengen erhöht den Bestand; „Rest stornieren“
   storniert offene Mengen und schließt ab (Fehlmengen erscheinen wieder im Lager).
 - Varianten, die bestellt/eingekauft/bewegt wurden oder Bestand haben, werden beim Entfernen **archiviert**; Artikel mit Verwendung werden beim Löschen archiviert.
 

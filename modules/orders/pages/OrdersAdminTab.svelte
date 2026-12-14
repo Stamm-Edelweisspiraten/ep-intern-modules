@@ -342,6 +342,9 @@
 				</Table.Cell>
 				<Table.Cell class="max-w-60">
 					<div class="truncate"><RecipientName recipient={o.recipient} /></div>
+					{#if o.member?.groups.length}
+						<div class="truncate text-xs text-muted-foreground">{o.member.groups.join(', ')}</div>
+					{/if}
 					{#if o.orderedBy &&
 						(o.recipient.kind !== 'member' || o.orderedBy.name !== o.recipient.name)}
 						<div class="truncate text-xs text-muted-foreground">von {o.orderedBy.name}</div>

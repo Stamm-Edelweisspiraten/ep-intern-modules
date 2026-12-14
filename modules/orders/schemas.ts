@@ -411,8 +411,8 @@ export interface Order {
 	number: string;
 	/** Empfänger: Mitglied (mit Rechnung), Gruppe oder Stamm (`id` = null, ohne Rechnung) */
 	recipient: { kind: RecipientKind; id: string | null; name: string };
-	/** Nur bei `recipient.kind = 'member'` */
-	member: { id: string; name: string } | null;
+	/** Nur bei `recipient.kind = 'member'`; `groups` = aktuelle Gruppennamen, nur für `manage` (sonst leer) */
+	member: { id: string; name: string; groups: string[] } | null;
 	orderedBy: { id: string; name: string } | null;
 	note: string | null;
 	status: OrderStatus;
@@ -555,7 +555,7 @@ export const supplierOrderInput = z.object({
 		})
 });
 export type SupplierOrderInput = z.input<typeof supplierOrderInput>;
-/** PATCH: Kopf jederzeit; `items` nur solange nichts eingegangen ist (sonst 409) */
+/** PATCH (nur offene Bestellungen): `items` auch nach Wareneingang; Menge ≥ eingegangen, Eingegangenes nicht entfernbar (422) */
 export const supplierOrderUpdateInput = supplierOrderInput.partial();
 export type SupplierOrderUpdateInput = z.input<typeof supplierOrderUpdateInput>;
 
