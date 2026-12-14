@@ -204,6 +204,49 @@ async function insertItems(tx: Tx, supplierOrderId: string, items: ItemIn[]): Pr
 	}
 }
 
+/**
+ * Positionen nachträglich ändern, auch nach Wareneingang: bestehende bleiben (ID, Eingang, Lagerbewegungen),
+ * Menge ≥ eingegangen; eine geänderte Menge hebt Storniertes auf. Eingegangene Positionen nicht entfernbar.
+ */
+async function replaceItems(tx: Tx, supplierOrderId: string, existing: Row[], items: ItemIn[]) {
+	const byVariant = new Map(existing.map((r) => [String(r.variant_id), r]));
+	const keep = new Set(items.map((it) => it.variantId));
+	const issues: Issue[] = [];
+	for (const r of existing) {
+		if (!keep.has(String(r.variant_id)) && num(r.received_qty) > 0) {
+			issues.push({
+				path: ['items'],
+				message: `${String(r.article_title)}${r.variant_label ? ` (Gr. ${String(r.variant_label)})` : ''} ist schon eingegangen und lässt sich nicht entfernen`
+			});
+		}
+	}
+	items.forEach((it, i) => {
+		const received = num(byVariant.get(it.variantId)?.received_qty);
+		if (it.quantity < received) {
+			issues.push({
+				path: ['items', i, 'quantity'],
+				message: `Mindestens ${received} (schon eingegangen)`
+			});
+		}
+	});
+	if (issues.length) throw errors.validation(issues);
+	for (const r of existing) {
+		if (!keep.has(String(r.variant_id)))
+			await tx.execute(sql`DELETE FROM supplier_order_items WHERE id = ${String(r.id)}`);
+	}
+	const fresh = items.filter((it) => !byVariant.has(it.variantId));
+	if (fresh.length) await insertItems(tx, supplierOrderId, fresh);
+	// rechte Seiten sehen die alten Werte: Storniertes bleibt nur bei unveränderter Menge
+	for (const [i, it] of items.entries()) {
+		await tx.execute(
+			sql`UPDATE supplier_order_items SET position = ${i}, unit_cost_cents = ${it.unitCostCents},
+					cancelled_qty = CASE WHEN quantity = ${it.quantity} THEN cancelled_qty ELSE 0 END,
+					quantity = ${it.quantity}
+				WHERE supplier_order_id = ${supplierOrderId} AND variant_id = ${it.variantId}`
+		);
+	}
+}
+
 function assertOpen(data: SupplierData) {
 	if (data.order.closed_at) throw errors.conflict('Lieferantenbestellung ist abgeschlossen');
 }
@@ -300,7 +343,8 @@ export const supplierEndpoints = [
 	defineEndpoint({
 		method: 'PATCH',
 		path: '/supplier-orders/:id',
-		summary: 'Lieferantenbestellung ändern (Positionen nur, solange nichts eingegangen ist)',
+		summary:
+			'Lieferantenbestellung ändern (Positionen auch nach Wareneingang, Menge ≥ eingegangen)',
 		tags: TAGS,
 		permission: PERM,
 		params: idParams,
@@ -316,15 +360,7 @@ export const supplierEndpoints = [
 			await mdb().transaction(async (tx) => {
 				const data = await loadOr404(tx, id, true);
 				assertOpen(data);
-				if (input.items) {
-					if (data.items.some((r) => num(r.received_qty) > 0 || num(r.cancelled_qty) > 0)) {
-						throw errors.conflict(
-							'Positionen lassen sich nach dem ersten Wareneingang nicht mehr ändern'
-						);
-					}
-					await tx.execute(sql`DELETE FROM supplier_order_items WHERE supplier_order_id = ${id}`);
-					await insertItems(tx, id, input.items);
-				}
+				if (input.items) await replaceItems(tx, id, data.items, input.items);
 				if (input.supplier !== undefined) {
 					await tx.execute(
 						sql`UPDATE supplier_orders SET supplier = ${input.supplier} WHERE id = ${id}`

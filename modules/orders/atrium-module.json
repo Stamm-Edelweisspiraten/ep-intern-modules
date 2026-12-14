@@ -3,7 +3,7 @@
 	"id": "orders",
 	"name": "Bestellungen",
 	"description": "Stammesartikel bestellen (Halstuch, Liederbuch …) für Mitglieder mit Rechnung über die Kasse, für Gruppen und den Stamm ohne Rechnung, Lager und Einkauf für die*den Kämmerer*in",
-	"version": "1.3.0",
+	"version": "1.4.0",
 	"core": ">=2.0.0-0 <3.0.0",
 	"dependencies": {
 		"members": {
